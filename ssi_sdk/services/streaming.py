@@ -46,6 +46,7 @@ from ssi_sdk.models import (
     TradingMessage,
 )
 from ssi_sdk.models.streaming import IntervalMessage
+from ssi_sdk.transport.close_info import CloseInfo
 from ssi_sdk.transport.dispatch import split_subscriptions
 from ssi_sdk.transport.reconnect import ConnectionEvent
 from ssi_sdk.transport.websocket_client import AsyncWebSocketClient, WebSocketClient
@@ -365,6 +366,26 @@ class _CallbackProperties:
     @on_connection.setter
     def on_connection(self, callback: Callable[[ConnectionEvent], Any] | None) -> None:
         self._ws.on_state = callback
+
+    @property
+    def on_close(self) -> Callable[[CloseInfo], Any] | None:
+        """Callback ``f(CloseInfo)`` called once each time the server (or the network) ends the
+        connection (code 1006 when the socket dropped without a close frame).
+
+        Not called for a close the SDK starts itself (``disconnect()``, token refresh). It runs
+        on the SDK's own thread (sync) or task (async): keep it short. The reason text is
+        informational, not a contract.
+        """
+        return getattr(self._ws, "on_close", None)
+
+    @on_close.setter
+    def on_close(self, callback: Callable[[CloseInfo], Any] | None) -> None:
+        self._ws.on_close = callback
+
+    @property
+    def last_close_info(self) -> CloseInfo | None:
+        """Close code + reason of the last server-side close (``None`` before the first)."""
+        return getattr(self._ws, "last_close_info", None)
 
 
 # ---------------------------------------------------------------------------

@@ -73,20 +73,45 @@ def _rows(data, what: str) -> list:
     """Return the rows of a bare-array endpoint.
 
     The server answers an empty result with HTTP 200 and ``{"code": 204}`` (an object,
-    not ``[]``), so that marker maps to an empty list rather than a parse error.
+    not ``[]``), so that marker maps to an empty list rather than a parse error. A bare
+    HTTP 204 reaches this function as ``{}`` (the REST client returns ``{}`` for it) and
+    maps to an empty list too; so does an object without a ``data`` key, and
+    ``{"data": [...]}`` yields its rows. An object carrying an error ``code`` (anything but
+    200/204, compared as a stripped string) raises ``APIError`` even when ``data`` holds a list
+    or is empty: an error is never an empty result.
     """
     if isinstance(data, list):
         return data
     if is_no_content(data):
         return []
+    if isinstance(data, dict):
+        code = data.get("code")
+        if code is not None and str(code).strip() not in ("200", "204"):
+            # An error code is never a valid result, whatever ``data`` holds (fail closed).
+            raise APIError(f"Error code in response while reading {what}", response_body=data)
+        rows = data.get("data")
+        if isinstance(rows, list):
+            return rows
+        if rows is None:
+            return []
     raise APIError(f"Unexpected response format while reading {what}", response_body=data)
 
 
 def _data_rows(data, what: str) -> list:
-    """Return the ``data`` rows of an enveloped endpoint (``{"data": [...], ...}``)."""
+    """Return the ``data`` rows of an enveloped endpoint (``{"data": [...], ...}``).
+
+    The ``{"code": 204}`` marker maps to an empty list, and so does an object without a
+    ``data`` key. An object carrying an error ``code`` (anything but 200/204, compared as a
+    stripped string) raises ``APIError`` even when ``data`` holds a list or is empty: an
+    error is never an empty result. Anything else that is not an object raises ``APIError``.
+    """
     if is_no_content(data):
         return []
     if isinstance(data, dict):
+        code = data.get("code")
+        if code is not None and str(code).strip() not in ("200", "204"):
+            # An error code is never a valid result, whatever ``data`` holds (fail closed).
+            raise APIError(f"Error code in response while reading {what}", response_body=data)
         rows = data.get("data")
         if rows is None:
             return []
@@ -124,6 +149,31 @@ def _check_paging(page: int, size: int) -> None:
     undefined results, so refuse them here."""
     require_positive(page, "page")
     require_positive(size, "size")
+
+
+_INDEX_SUMMARY_DATE = re.compile(r"[0-9]{4}/[0-9]{2}/[0-9]{2}")
+
+
+def _require_index_summary_date(trading_date: object) -> None:
+    """Fail early when ``tradingDate`` is not a real ``yyyy/MM/dd`` date, as the server's
+    ``IndexSummaryValidator`` would (it answers 400213): exactly four, two and two ASCII digits,
+    a day that exists in that month, year 0001-9999 (``datetime`` takes the same range).
+
+    Not ``parse_date_arg``: ``strptime`` also takes ``2026/1/5`` and non-ASCII digits, which the
+    server refuses. The value is echoed only as short printable text.
+    """
+    if isinstance(trading_date, str) and _INDEX_SUMMARY_DATE.fullmatch(trading_date):
+        try:
+            datetime(int(trading_date[:4]), int(trading_date[5:7]), int(trading_date[8:]))
+            return
+        except ValueError:
+            pass
+    if isinstance(trading_date, str):
+        cut = "..." if len(trading_date) > 32 else ""
+        shown = "'" + re.sub(r"[^ -~]", "?", trading_date[:32]) + cut + "'"
+    else:
+        shown = f"a {type(trading_date).__name__}"
+    raise ValidationError(f"tradingDate must be formatted YYYY/MM/DD, got {shown}")
 
 
 def _clamp_future_end(timeframe: Timeframe, from_date: str, to_date: str) -> str:
@@ -426,9 +476,9 @@ class AsyncMarketDataService:
         Returns:
             Raw OHLC payload.
         Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
+            NotImplementedError: Always. The server has ``GET data/file`` and
+                ``GET data/download``, but this SDK does not support them yet, so this
+                method stays unimplemented.
         """
         return await self._download_ohlc(symbol, Timeframe.MINUTE_1)
 
@@ -440,9 +490,9 @@ class AsyncMarketDataService:
         Returns:
             Raw OHLC payload.
         Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
+            NotImplementedError: Always. The server has ``GET data/file`` and
+                ``GET data/download``, but this SDK does not support them yet, so this
+                method stays unimplemented.
         """
         return await self._download_ohlc(symbol, Timeframe.DAY_1)
 
@@ -781,10 +831,12 @@ class AsyncMarketDataService:
         Returns:
             The index summary, or None if not found.
         Raises:
-            ValidationError: If index or trading_date is empty.
+            ValidationError: If index or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(index, "index")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = await self._get_index_summary(index=index, trading_date=trading_date)
         return result[0] if result else None
 
@@ -815,10 +867,12 @@ class AsyncMarketDataService:
         Returns:
             The board summary, or None if not found.
         Raises:
-            ValidationError: If board or trading_date is empty.
+            ValidationError: If board or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(board, "board")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = await self._get_index_summary(board=board, trading_date=trading_date)
         return result[0] if result else None
 
@@ -1201,9 +1255,9 @@ class MarketDataService:
         Returns:
             Raw OHLC payload.
         Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
+            NotImplementedError: Always. The server has ``GET data/file`` and
+                ``GET data/download``, but this SDK does not support them yet, so this
+                method stays unimplemented.
         """
         return self._download_ohlc(symbol, Timeframe.MINUTE_1)
 
@@ -1215,9 +1269,9 @@ class MarketDataService:
         Returns:
             Raw OHLC payload.
         Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
+            NotImplementedError: Always. The server has ``GET data/file`` and
+                ``GET data/download``, but this SDK does not support them yet, so this
+                method stays unimplemented.
         """
         return self._download_ohlc(symbol, Timeframe.DAY_1)
 
@@ -1556,10 +1610,12 @@ class MarketDataService:
         Returns:
             The index summary, or None if not found.
         Raises:
-            ValidationError: If index or trading_date is empty.
+            ValidationError: If index or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(index, "index")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = self._get_index_summary(index=index, trading_date=trading_date)
         return result[0] if result else None
 
@@ -1590,10 +1646,12 @@ class MarketDataService:
         Returns:
             The board summary, or None if not found.
         Raises:
-            ValidationError: If board or trading_date is empty.
+            ValidationError: If board or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(board, "board")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = self._get_index_summary(board=board, trading_date=trading_date)
         return result[0] if result else None
 

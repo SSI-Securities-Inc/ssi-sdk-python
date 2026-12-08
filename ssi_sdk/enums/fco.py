@@ -48,13 +48,14 @@ class FCOOperator(BaseEnum):
 class FCOStatus(BaseEnum):
     """Processing status of an FCO.
 
-    Descriptions are inferred from the code names; keep unknown values as raw strings.
+    Descriptions are inferred from the code names, except ``TRIT``, which follows the server's
+    ``ProcessStatusEnum`` comment. Keep unknown values as raw strings.
 
     Members:
         ``INIT``: Created.
         ``WAIT``: Waiting for its trigger.
         ``TRI``: Triggered.
-        ``TRIT``: Triggered, its order(s) in progress.
+        ``TRIT``: Triggered Cancelled: it was triggered, then cancelled.
         ``TER``: Terminated.
         ``FIS``: Finished.
         ``WC``: Waiting for cancellation.

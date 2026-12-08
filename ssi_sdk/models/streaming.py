@@ -63,6 +63,11 @@ def _opt_number(value: object) -> int | float | None:
     return int(number) if number == int(number) else number
 
 
+def _id_text(value: object) -> str:
+    """Id as text: ``""`` only when the server sent null/omitted it; ``0`` stays ``"0"``."""
+    return "" if value is None else str(value)
+
+
 @dataclass
 class RequestMessage:
     """Message format for subscribing/unsubscribing to streaming channels.
@@ -115,7 +120,8 @@ class HeartbeatMessage:
 
         Never raises: a missing key, an unknown method/channel (kept as the raw string) or
         a non-dict input all yield a usable message. The ping ack is
-        ``{"method": "PING_PONG", "channel": "HEARTBEAT", "status": "ok", "message": "pong"}``.
+        ``{"method": "ping_pong", "channel": "HEARTBEAT", "status": "ok", "message": "pong"}``
+        on the data stream (lower case; the trading stream sends ``"PING_PONG"``).
 
         Args:
             data: Heartbeat payload with ``method``, ``channel``, ``status``, ``message`` keys.
@@ -137,7 +143,7 @@ class TradeMessage:
     """Real-time trade tick.
 
     Attributes:
-        type: Message/FCO type.
+        type: Always ``DataType.TRADE``; the SDK sets it, it is not read from the payload.
         trading_time: Time of the event as the server sends it.
         symbol: Ticker symbol.
         price: Price in VND (a word such as ``"ATO"`` for market-priced orders).
@@ -277,11 +283,13 @@ class IntervalMessage:
     """Real-time trade interval.
 
     Attributes:
-        type: Message/FCO type.
-        interval_time: Start time of the candle.
-        trading_time: Time of the event as the server sends it.
+        type: Always ``DataType.TRADE``. The SDK does not set it from the topic, so index
+            candles (``trade.index.<index>@1m`` / ``@5m``) also report ``TRADE``.
+        interval_time: Start time of the candle (``st``), ``"yyyy/MM/dd HH:mm:ss"``. The server does not
+            state a time zone.
+        trading_time: Time of the last tick in the candle (``t``), same format.
         symbol: Ticker symbol.
-        open: Opening price (``None`` if the server did not send it).
+        open: Opening price (``0`` if the server did not send it).
         high: Highest price.
         low: Lowest price.
         close: Closing/last price.
@@ -327,7 +335,7 @@ class QuoteMessage:
     """Real-time bid/ask quote update.
 
     Attributes:
-        type: Message/FCO type.
+        type: Always ``DataType.QUOTE``; the SDK sets it, it is not read from the payload.
         trading_time: Time of the event as the server sends it.
         symbol: Ticker symbol.
         bid_prices: Bid prices, best first.
@@ -520,7 +528,7 @@ class ForeignRoomMessage:
     """Foreign room (foreign investor activity) data.
 
     Attributes:
-        type: Message/FCO type.
+        type: Always ``DataType.ROOM``; the SDK sets it, it is not read from the payload.
         trading_time: Time of the event as the server sends it.
         symbol: Ticker symbol.
         total_room: Total foreign room.
@@ -567,7 +575,7 @@ class PutMessage:
     """Put-through (deal) data.
 
     Attributes:
-        type: Message/FCO type.
+        type: Always ``DataType.PUT``; the SDK sets it, it is not read from the payload.
         trading_time: Time of the event as the server sends it.
         symbol: Ticker symbol.
         price: Price in VND (a word such as ``"ATO"`` for market-priced orders).
@@ -609,7 +617,7 @@ class OddLotMessage:
     """Odd-lot trade data.
 
     Attributes:
-        type: Message/FCO type.
+        type: Always ``DataType.ODD_LOT``; the SDK sets it, it is not read from the payload.
         trading_time: Time of the event as the server sends it.
         symbol: Ticker symbol.
         price: Price in VND (a word such as ``"ATO"`` for market-priced orders).
@@ -661,10 +669,12 @@ class OrderStatusMessage:
 
     Prices of ATO/ATC/MP orders are words, so ``price`` is a ``Decimal`` when numeric and
     the raw string otherwise. Besides the usual cycle an order can report ``PD`` (accepted,
-    not yet at the exchange) and ``RJ`` (rejected by the server itself, with ``error_code``).
+    not yet at the exchange) and ``RJ`` (rejected by the server itself; read the reason from
+    ``reject_reason`` / ``error_message``, because ``error_code`` is always empty).
 
     Attributes:
-        type: Message/FCO type.
+        type: Always ``StreamingType.ORDER``; the SDK sets it, it is not read from the payload. The payload's
+            ``eventType`` only picks the model.
         account_no: Trading account number.
         client_request_id: Idempotency key chosen by the caller (<= 20 characters).
         order_id: Server-assigned order id.
@@ -682,13 +692,16 @@ class OrderStatusMessage:
             know.
         input_time: When the order was entered, ``"yyyy/MM/dd HH:mm:ss"``.
         modified_time: When the order was last modified, ``"yyyy/MM/dd HH:mm:ss"``.
-        message: Server message (for a rejection, the reason).
+        message: Always the server's ``rejectReason`` (same value as ``reject_reason``); it
+            does not fall back to ``errorMessage``. Read ``error_message`` for that text.
         avg_price: Average matched price.
         reject_reason: Why the order was rejected.
         system_request_id: Server-side request id.
-        error_code: Server error code when the order was rejected.
-        error_message: Server error text when the order was rejected.
-        notify_id: Server notification id.
+        error_code: Server error code. The server currently always sends it empty (``""``); use
+            ``reject_reason`` / ``error_message`` for the reason of a rejection.
+        error_message: Server error text when the order was rejected (the ``errorMessage``
+            field; kept separate from ``message``).
+        notify_id: Server notification id as text (``"0"`` is kept; ``""`` when absent/null).
         connection_id: Id of the connection the request came from.
     """
 
@@ -754,7 +767,7 @@ class OrderStatusMessage:
             system_request_id=data.get("systemRequestId", "") or "",
             error_code=str(data.get("errorCode") or ""),
             error_message=data.get("errorMessage", "") or "",
-            notify_id=str(data.get("notifyId") or ""),
+            notify_id=_id_text(data.get("notifyId")),
             connection_id=str(data.get("connectionId") or ""),
         )
 
@@ -764,8 +777,8 @@ class OrderMatchMessage:
     """A fill of an order (``orderMatchEvent`` on ``order.<account>``).
 
     Attributes:
-        type: Message/FCO type.
-        notify_id: Server notification id.
+        type: Always ``StreamingType.ORDER_MATCH``; the SDK sets it, it is not read from the payload.
+        notify_id: Server notification id as text (``"0"`` is kept; ``""`` when absent/null).
         connection_id: Id of the connection the request came from.
         client_request_id: Idempotency key chosen by the caller (<= 20 characters).
         order_id: Server-assigned order id.
@@ -801,7 +814,7 @@ class OrderMatchMessage:
             A populated OrderMatchMessage; every field tolerates being absent.
         """
         return cls(
-            notify_id=str(data.get("notifyId") or ""),
+            notify_id=_id_text(data.get("notifyId")),
             connection_id=str(data.get("connectionId") or ""),
             client_request_id=data.get("clientRequestId", "") or "",
             order_id=data.get("orderId", "") or "",
@@ -822,7 +835,7 @@ class PortfolioMessage:
     sends them, so they stay ``None``.
 
     Attributes:
-        type: Message/FCO type.
+        type: Always ``StreamingType.PORTFOLIO``; the SDK sets it, it is not read from the payload.
         account_no: Trading account number.
         symbol: Ticker symbol.
         long_qty: Long quantity.
@@ -832,6 +845,8 @@ class PortfolioMessage:
         floating_pl: Floating profit/loss.
         trading_pl: Realised trading profit/loss.
         position_type: Type of the position as the server reports it.
+        notify_id: Server notification id as text (``"0"`` is kept; ``""`` when absent/null).
+        connection_id: Id of the connection that triggered the update; ``""`` when absent/null.
     """
 
     type: StreamingType = StreamingType.PORTFOLIO
@@ -850,6 +865,8 @@ class PortfolioMessage:
     floating_pl: float | None = None
     trading_pl: float | None = None
     position_type: str = ""
+    notify_id: str = ""
+    connection_id: str = ""
 
     @classmethod
     def from_dict(cls, data: dict) -> PortfolioMessage:
@@ -858,7 +875,8 @@ class PortfolioMessage:
         Args:
             data: Payload with ``accountNo``, ``symbol``, ``longQty``, ``shortQty``, ``net``
                 (may be negative), ``bidAvgPrice``, ``askAvgPrice``, ``tradePrice``,
-                ``marketPrice``, ``floatingPL``, ``tradingPL`` and ``positionType``.
+                ``marketPrice``, ``floatingPL``, ``tradingPL``, ``positionType``,
+                ``notifyId`` and ``connectionId``.
         Returns:
             A populated PortfolioMessage; a price the server omitted is ``None``.
         """
@@ -878,12 +896,14 @@ class PortfolioMessage:
             floating_pl=to_opt_float(data.get("floatingPL")),
             trading_pl=to_opt_float(data.get("tradingPL")),
             position_type=str(data.get("positionType") or ""),
+            notify_id=_id_text(data.get("notifyId")),
+            connection_id=_id_text(data.get("connectionId")),
         )
 
 
 @dataclass
 class FCOOrderUpdateMessage:
-    """Real-time order status update (portfolio streaming).
+    """Real-time update of a conditional order (``fcoEvent`` on the trading stream).
 
     Attributes:
         fco_id: Id of the conditional order.
@@ -898,9 +918,10 @@ class FCOOrderUpdateMessage:
         status: Status: an enum member, or the raw string for a value this SDK does not
             know.
         message: Server message (for a rejection, the reason).
-        username: User the event belongs to.
+        username: User the event belongs to. It identifies a person, so it is left out of
+            ``repr()``/``str()``.
         event_type: Event type reported by the server.
-        type: Message/FCO type.
+        type: FCO type (the payload's ``type``), as an ``FCOType`` member or the raw string.
     """
 
     fco_id: str = ""
@@ -914,7 +935,7 @@ class FCOOrderUpdateMessage:
     updated_time: str = ""
     status: str = ""
     message: str = ""
-    username: str = ""
+    username: str = field(default="", repr=False)
     event_type: str = ""
     type: FCOType | str | None = None
 
@@ -926,7 +947,9 @@ class FCOOrderUpdateMessage:
             data: Raw payload with keys ``fcoId``, ``processStatus``, ``matchedQuantity``,
                 ``isPlaceOrder``, ``symbol``, ``quantity``, ``price``, ``accountNo``,
                 ``updatedTime``, ``status``, ``message``, ``username``, ``eventType``,
-                ``type``, ``order``, ``attachedOrder``.
+                ``type``. The payload also carries ``order`` and ``attachedOrder``; this SDK does not
+                parse them yet. The server always sends ``price`` as a
+                string (``"0"`` when it has none); a missing key gives ``"0"`` too.
         Returns:
             A populated FCOOrderUpdateMessage instance.
         """
@@ -938,7 +961,7 @@ class FCOOrderUpdateMessage:
             is_place_order=common["is_place_order"],
             symbol=common["symbol"],
             quantity=common["quantity"],
-            price=data.get("price", 0),
+            price=data.get("price", "0"),
             account_no=common["account_no"],
             updated_time=data.get("updatedTime", ""),
             status=data.get("status", ""),

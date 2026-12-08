@@ -18,6 +18,7 @@ from ssi_sdk.exceptions import (
     APIError,
     AuthenticationError,
     DuplicateRequestError,
+    ForbiddenError,
     RateLimitError,
     ReauthenticationRequired,
     SmartOTPPendingError,
@@ -27,9 +28,13 @@ from ssi_sdk.exceptions import (
     ValidationError,
     WebSocketError,
 )
+from ssi_sdk.models.trading_ws_ack import RejectedCategory, SubscribeAckResult
 from ssi_sdk.services.trading_ws import AsyncTradingWSService, TradingWSService
+from ssi_sdk.transport.close_info import CloseInfo
 from ssi_sdk.transport.trading_ws import (
     AsyncTradingWSClient,
+    TradingEvent,
+    TradingEventKind,
     TradingWSClient,
     TradingWSResponse,
 )
@@ -53,12 +58,19 @@ __all__ = [
     "TradingWSClient",
     "AsyncTradingWSClient",
     "TradingWSResponse",
+    "TradingEvent",
+    "TradingEventKind",
+    "SubscribeAckResult",
+    "RejectedCategory",
+    # Close code + reason of a WebSocket (stream and Trading WS)
+    "CloseInfo",
     # Config
     "Config",
     # Exceptions
     "APIError",
     "AuthenticationError",
     "DuplicateRequestError",
+    "ForbiddenError",
     "ReauthenticationRequired",
     "SmartOTPPendingError",
     "SmartOTPRejectedError",

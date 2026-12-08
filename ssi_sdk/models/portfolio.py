@@ -14,6 +14,7 @@ from ssi_sdk.utils import (
     to_float,
     to_int,
     to_number,
+    to_opt_float,
     to_opt_int,
     to_price,
 )
@@ -50,7 +51,23 @@ class AccountBalanceRequest:
 
 @dataclass
 class EquityAccountBalance:
-    """Equity account balance information."""
+    """Equity account balance information.
+
+    For equity accounts the server currently sends ``interestLoan``, ``overdueFeeLoan``,
+    ``advancedCashT0``, ``advancedCashT1`` and ``dividend`` as ``null`` (or leaves them out)
+    because its cash source has no matching value. The numeric attributes keep their type and
+    read ``0.0`` in that case, which looks the same as a real ``0``. Use the ``has_*`` flags to
+    tell them apart.
+
+    Attributes:
+        has_interest_loan: ``True`` only when this response carried a number for
+            ``interestLoan`` (``False`` for ``null`` or a missing key). Set per response,
+            not by account type.
+        has_overdue_fee_loan: Same, for ``overdueFeeLoan`` / ``overdue_fee_loan``.
+        has_advance_cash_t0: Same, for ``advancedCashT0`` / ``advance_cash_t0``.
+        has_advance_cash_t1: Same, for ``advancedCashT1`` / ``advance_cash_t1``.
+        has_dividend: Same, for ``dividend``.
+    """
 
     account_no: str = ""
     account_balance: float = 0.0
@@ -71,6 +88,11 @@ class EquityAccountBalance:
     advance_cash_t1: float = 0.0
     hold_subscription: float = 0.0
     dividend: float = 0.0
+    has_interest_loan: bool = False
+    has_overdue_fee_loan: bool = False
+    has_advance_cash_t0: bool = False
+    has_advance_cash_t1: bool = False
+    has_dividend: bool = False
 
     @classmethod
     def from_dict(cls, data: dict) -> EquityAccountBalance:
@@ -78,7 +100,8 @@ class EquityAccountBalance:
 
         Args:
             data: Equity balance payload with camelCase keys (e.g. ``accountNo``,
-                ``accountBalance``); missing keys default to empty or ``0.0``.
+                ``accountBalance``); missing keys default to empty or ``0.0``. The ``has_*``
+                flags are ``True`` only for a field that holds a number in this payload.
         Returns:
             Populated EquityAccountBalance instance.
         """
@@ -102,6 +125,13 @@ class EquityAccountBalance:
             advance_cash_t1=to_float(pick(data, "advancedCashT1", "advanceCashT1")),
             hold_subscription=to_float(data.get("holdSubscription")),
             dividend=to_float(data.get("dividend")),
+            has_interest_loan=to_opt_float(data.get("interestLoan")) is not None,
+            has_overdue_fee_loan=to_opt_float(data.get("overdueFeeLoan")) is not None,
+            has_advance_cash_t0=to_opt_float(pick(data, "advancedCashT0", "advanceCashT0"))
+            is not None,
+            has_advance_cash_t1=to_opt_float(pick(data, "advancedCashT1", "advanceCashT1"))
+            is not None,
+            has_dividend=to_opt_float(data.get("dividend")) is not None,
         )
 
 
@@ -391,12 +421,13 @@ class Position:
     """Position information.
 
     Attributes:
-        equity: Equity section (``None`` if the account has none).
-        derivative: Derivative section (``None`` if the account has none).
+        equity: Equity positions; an empty list if the account has none (never ``None``).
+        derivative: Derivative section; an empty ``AllDerivativePosition`` (both lists empty)
+            if the account has none (never ``None``).
     """
 
-    equity: list[EquityPosition] | None = None
-    derivative: AllDerivativePosition | None = None
+    equity: list[EquityPosition] = field(default_factory=list)
+    derivative: AllDerivativePosition = field(default_factory=AllDerivativePosition)
 
     @classmethod
     def from_dict(cls, data: dict, account_no: str = "") -> Position:
@@ -404,8 +435,9 @@ class Position:
 
         Args:
             data: Payload with optional ``equity`` list and ``derivative`` section (object
-                or list); absent or empty sections yield ``None`` for that side. The
-                server's ``{"code": 204}`` marker yields an empty Position.
+                or list); absent, null or empty sections yield an empty list / an
+                empty ``AllDerivativePosition``, never ``None``. The server's
+                ``{"code": 204}`` marker yields an empty Position.
             account_no: Account attached to derivative positions that carry none.
         Returns:
             Position wrapping the parsed equity and derivative positions.
@@ -413,12 +445,9 @@ class Position:
         if is_no_content(data) or not isinstance(data, dict):
             return cls()
         equity = data.get("equity")
-        derivative = data.get("derivative")
         return cls(
-            equity=EquityPosition.from_list(equity) if equity else None,
-            derivative=AllDerivativePosition.from_dict(derivative, account_no)
-            if derivative
-            else None,
+            equity=EquityPosition.from_list(equity) if isinstance(equity, list) else [],
+            derivative=AllDerivativePosition.from_dict(data.get("derivative"), account_no),
         )
 
 

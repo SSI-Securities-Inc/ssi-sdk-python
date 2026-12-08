@@ -40,11 +40,13 @@ class StreamingType(BaseEnum):
         ``ORDER``: ``orderEvent``: an order changed status.
         ``ORDER_MATCH``: ``orderMatchEvent``: a fill.
         ``PORTFOLIO``: ``clientPortfolioEvent``: a derivative position update.
+        ``FCO_ORDER``: ``fcoEvent``: an FCO (conditional order) update.
     """
 
     ORDER = "orderEvent"
     ORDER_MATCH = "orderMatchEvent"
     PORTFOLIO = "clientPortfolioEvent"
+    FCO_ORDER = "fcoEvent"
 
 
 class DataTopic(BaseEnum):
