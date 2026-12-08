@@ -31,7 +31,8 @@ No public name, parameter or exception was removed or renamed, and every new par
   `ServerErrorCode.from_value(x) is None` to find an unknown code (six more codes are known now).
 - Runtime risk: **REST GET requests are retried by default** on 502 / 503 / 504, connection errors and timeouts: up to 4 calls and up to
   15 s of extra waiting, and each retry uses the rate limit. POST / PUT / DELETE / PATCH (orders, transfers, authentication) are not
-  retried. If you already retry in your own code or need a short total timeout, pass `max_get_retries=0`.
+  retried. If you already retry in your own code or need a short total timeout, pass `max_get_retries=0`; a 429 on a GET is still
+  waited out and re-sent up to 3 times even then (see Changed).
 - Trading WebSocket signing (see Changed): the default `signature_encoding="auto"` now signs as hex from the first command and no longer
   re-sends a command whose signature the server refused; you get `TradingWSError` (401006 / 401008 / 401013) at once. If you pass
   `signature_encoding="base64"` and every signed command fails this way, switch to `"auto"` or `"hex"`. Code that relied on the SDK
@@ -57,7 +58,8 @@ No public name, parameter or exception was removed or renamed, and every new par
   `WebSocketClient`, `AsyncWebSocketClient`, `TradingWSClient`, `AsyncTradingWSClient`) have an optional `on_close(info)` callback
   and a read-only `last_close_info` (`None` before the first close). `on_close` is called once each time the server (or the
   network) ends the connection.
-  - It is **not** called for a close you start yourself (`disconnect()` / `close()`, also not for a late close-frame echo), and
+  - It is **not** called for a close you start yourself (`disconnect()` / `close()`, also not for a late close-frame echo), nor for
+    the close the stream client makes itself to re-open the socket with a new token (proactive token refresh), and
     **not** called when the server refuses the connection during the handshake (HTTP 403, or a close 1008 sent as the
     refusal): then the error you get is `AuthenticationError`, `ForbiddenError` or `TradingWSError`.
   - `code` is an `int`: 1006 when the socket drops without a close frame, 1005 for a close frame without a status code. `reason`
@@ -153,7 +155,9 @@ if ack.partial:
   Timeout retries of a GET now share this budget: `max_retries` (default 5) no longer lets a GET retry more than `max_get_retries`
   times, which lowers the default number of GET timeout retries from 5 to 3, and one timeout wait is now capped at 5 s (it was 2, 4,
   8, 16 and 32 s with no cap). A timeout retry keeps the wait from `retry_delay_ms` (2 s, 4 s, 5 s by default) with no jitter.
-  `max_get_retries=0` turns off all GET retries, timeouts included. Each retry goes through the rate limiter and logs
+  `max_get_retries=0` turns off all GET retries, timeouts included. A 429 is not part of this budget and is handled as in 3.3.2,
+  also with `max_get_retries=0`: a GET that gets 429 waits (the `Retry-After`, otherwise 1 s doubling) and is sent again up to 3 times
+  (`RATE_LIMIT_MAX_RETRIES`); a wait above 30 s (`RATE_LIMIT_MAX_WAIT_MS`) is not taken and `RateLimitError` is raised. Each retry goes through the rate limiter and logs
   `GET retry n/N after HTTP 503: waiting X ms` at warning level (no URL, query, header or token). If your application needs a short
   total timeout, plan for up to 4 calls plus up to 15 s of waiting, or pass `max_get_retries=0`. A `max_get_retries` above 6 without a
   `Retry-After` will not reach that many retries because of the 15 s total. A non-GET request sent with an explicit `retry=True` (the
