@@ -138,7 +138,7 @@ class PlaceOrderResponse:
         """
         order_status = _parse_status(data.get("orderStatus"))
         return cls(
-            order_id=data.get("orderId", ""),
+            order_id=str(data.get("orderId") or ""),
             client_request_id=data.get("clientRequestId", ""),
             status=order_status,
         )
@@ -237,7 +237,7 @@ class ModifyOrderResponse:
         order_status = _parse_status(data.get("orderStatus"))
         return cls(
             client_modify_id=data.get("clientModifyId", ""),
-            order_id=data.get("orderId", ""),
+            order_id=str(data.get("orderId") or ""),
             client_request_id=data.get("clientRequestId", ""),
             status=order_status,
         )
@@ -324,7 +324,7 @@ class CancelOrderResponse:
         order_status = _parse_status(data.get("orderStatus"))
         return cls(
             client_cancel_id=data.get("clientCancelId", ""),
-            order_id=data.get("orderId", ""),
+            order_id=str(data.get("orderId") or ""),
             client_request_id=data.get("clientRequestId", ""),
             status=order_status,
         )
@@ -479,12 +479,16 @@ class BatchOrderResult:
 
     @classmethod
     def from_dict(cls, data: dict) -> BatchOrderResult:
-        """Build a result from one ``results[]`` item; every key is optional."""
+        """Build a result from one ``results[]`` item; every key is optional.
+
+        ``success`` is strict: only a real JSON ``true`` is ``True`` (the string ``"false"``
+        or ``1`` is not).
+        """
         return cls(
             client_request_id=str(data.get("clientRequestId") or ""),
             order_id=str(data.get("orderId") or ""),
             status=_parse_status(data.get("orderStatus")),
-            success=bool(data.get("success", False)),
+            success=data.get("success") is True,
             error_code=str(data.get("errorCode") or ""),
             error_message=str(data.get("errorMessage") or ""),
             client_cancel_id=str(data.get("clientCancelId") or ""),
@@ -506,10 +510,11 @@ class BatchOrderResponse:
     @classmethod
     def from_dict(cls, data: dict) -> BatchOrderResponse:
         """Parse the response; a missing or non-list ``results`` is an empty list."""
-        raw = data.get("results") if isinstance(data, dict) else None
+        src = data if isinstance(data, dict) else {}
+        raw = src.get("results")
         items = raw if isinstance(raw, list) else []
         return cls(
-            batch_request_id=str((data or {}).get("batchRequestId") or ""),
+            batch_request_id=str(src.get("batchRequestId") or ""),
             results=[BatchOrderResult.from_dict(item) for item in items if isinstance(item, dict)],
         )
 

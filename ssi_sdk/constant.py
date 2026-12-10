@@ -5,7 +5,7 @@
 # ---------------------------------------------------------------------------
 # Page size SDK requests are sent with. The server defaults to 10 and has no upper bound, so
 # a large explicit size is chosen on purpose to cut round trips (and, for the order book,
-# because the server pages it unreliably, see server issue S-06); it is always sent explicitly.
+# because the server pages it unreliably); it is always sent explicitly.
 DEFAULT_SIZE = 1000
 DEFAULT_PAGE = 1
 # ---------------------------------------------------------------------------
@@ -14,6 +14,10 @@ DEFAULT_PAGE = 1
 DEFAULT_TIMEOUT_MS = 60_000
 DEFAULT_MAX_RETRIES = 5
 DEFAULT_RETRY_DELAY_MS = 2_000  # base for exponential backoff
+# A REST GET is retried on 502/503/504, connection errors and timeouts, this many times by
+# default (``Config.max_get_retries``; 0 turns it off, more than the limit is refused).
+DEFAULT_MAX_GET_RETRIES = 3
+MAX_GET_RETRIES_LIMIT = 10
 DEFAULT_RATE_LIMIT_PER_SECOND = 10
 # The server states its quota in ``X-RateLimit-Limit`` and, on 429, ``Retry-After``; the REST client
 # follows them. A 429 on a GET is waited out and retried this many times, never longer than this.
@@ -148,8 +152,10 @@ TOPIC_MARKET_FLAG = "market.flag"
 # Order request ids: the server rejects anything longer than 20 characters.
 MAX_CLIENT_REQUEST_ID_LENGTH = 20
 
-# Server MaxBatchOrderCount (its default, configurable on the server): a batch holds at most this
-# many orders. ``Config.max_batch_orders`` overrides it if SSI changes the server setting.
+# SDK default for the most orders in one batch request (20 is the SDK's own choice). The server's
+# limit is MaxBatchOrderCount: its code default is 50 (OrderConfig.cs) and it is set per
+# environment, so the production value is not confirmed. Set ``Config.max_batch_orders`` to match
+# the server.
 MAX_BATCH_ORDERS = 20
 
 # ---------------------------------------------------------------------------
@@ -157,9 +163,30 @@ MAX_BATCH_ORDERS = 20
 # ---------------------------------------------------------------------------
 WS_RECONNECT_MAX_DELAY_MS = 60_000  # upper bound of the exponential backoff
 WS_RATE_LIMIT_BACKOFF_MS = 30_000  # minimum wait after the server answers 429 on connect
+# Ceiling for the wait after a 429 refusal, even when the frame carries a larger retryAfter: keeps
+# the value in range for asyncio.sleep / threading.Event.wait and stops the stream stalling too long.
+WS_RATE_LIMIT_MAX_WAIT_MS = 180_000
 WS_TOKEN_REFRESH_LEAD_MS = 60_000  # reconnect with a fresh token this long before expiry
+# Longest single wait for that proactive reconnect (24 h). A refresh further away is waited for in
+# 24 h steps, computing the remaining time again after each one (no reconnect, no new token), so a
+# far-off or odd expiry never hands asyncio.sleep / threading.Event.wait an out-of-range timeout.
+WS_TOKEN_REFRESH_MAX_WAIT_MS = 86_400_000
+# Shortest time between two proactive token refreshes of one stream (30 s). When the expiry is still past
+# or inside the lead right after a refresh (refresh token about to end, client clock ahead of the server),
+# the next proactive refresh waits for the rest of this interval instead of refreshing and reconnecting in
+# a tight loop. The first proactive refresh after connect() is not delayed; a normal expiry never is.
+WS_TOKEN_REFRESH_MIN_INTERVAL_MS = 30_000
 WS_SERVER_MAX_CONNECTIONS = 10  # the server allows this many sockets per client
 
-# The stream server's MaxMessageSize is 4096 bytes. Keep every frame we send under it (with a
-# margin): a long topic list is split over several subscribe/unsubscribe frames.
+# FastConnect.Stream does not enforce a frame size limit in its code. We still keep every frame we
+# send under 4000 bytes as a precaution (a gateway or proxy in front may limit frames): a long
+# topic list is split over several subscribe/unsubscribe frames.
 WS_MAX_FRAME_BYTES = 4000
+
+# Protocol-level ping of the SYNC stream client. ``websocket-client`` sends NO ping by default
+# (``ping_interval=0``), so a half-open socket would never be noticed. The async client already
+# gets ``websockets``' own default (ping every 20 s). FastConnect.Stream keepalive is 30 s, so
+# the sync client pings every 20 s too. ``websocket-client`` rejects ``ping_timeout >=
+# ping_interval``, so the pong deadline is shorter: 10 s.
+WS_PING_INTERVAL_MS = 20_000
+WS_PING_TIMEOUT_MS = 10_000

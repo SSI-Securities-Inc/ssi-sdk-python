@@ -75,8 +75,10 @@ def sign(data: str, private_key: str, encoding: Literal["hex", "base64"] = "hex"
     Args:
         data: The plaintext string to sign.
         private_key: Base64-encoded XML RSA private key string.
-        encoding: ``"hex"`` (REST ``X-Signature``) or ``"base64"`` (trading WebSocket, as its
-            public documentation states).
+        encoding: ``"hex"`` (default: REST ``X-Signature``, and the trading WebSocket in its
+            default ``signature_encoding="auto"`` mode, the form the server verifies) or
+            ``"base64"`` (only when a trading WebSocket client is set to
+            ``signature_encoding="base64"`` explicitly).
     Returns:
         The RSA signature in the requested encoding.
     Raises:

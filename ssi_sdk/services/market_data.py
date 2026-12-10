@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from collections.abc import AsyncIterator, Iterator
 from datetime import datetime
@@ -33,11 +34,22 @@ from ssi_sdk.models import (
     MasterData,
     MasterDataRequest,
     OHLCData,
+    OHLCFile,
     OHLCRequest,
     SecuritiesInfo,
     SecuritiesInfoRequest,
     SecuritiesSummary,
     SecuritiesSummaryRequest,
+)
+from ssi_sdk.services.ohlc_download import (
+    DownloadLimits,
+    plan_by_date,
+    plan_by_range,
+    plan_by_year,
+    plan_daily,
+    resolve_limits,
+    run_async,
+    run_sync,
 )
 from ssi_sdk.transport.rest_client import AsyncRestClient, RestClient
 from ssi_sdk.utils import (
@@ -73,20 +85,45 @@ def _rows(data, what: str) -> list:
     """Return the rows of a bare-array endpoint.
 
     The server answers an empty result with HTTP 200 and ``{"code": 204}`` (an object,
-    not ``[]``), so that marker maps to an empty list rather than a parse error.
+    not ``[]``), so that marker maps to an empty list rather than a parse error. A bare
+    HTTP 204 reaches this function as ``{}`` (the REST client returns ``{}`` for it) and
+    maps to an empty list too; so does an object without a ``data`` key, and
+    ``{"data": [...]}`` yields its rows. An object carrying an error ``code`` (anything but
+    200/204, compared as a stripped string) raises ``APIError`` even when ``data`` holds a list
+    or is empty: an error is never an empty result.
     """
     if isinstance(data, list):
         return data
     if is_no_content(data):
         return []
+    if isinstance(data, dict):
+        code = data.get("code")
+        if code is not None and str(code).strip() not in ("200", "204"):
+            # An error code is never a valid result, whatever ``data`` holds (fail closed).
+            raise APIError(f"Error code in response while reading {what}", response_body=data)
+        rows = data.get("data")
+        if isinstance(rows, list):
+            return rows
+        if rows is None:
+            return []
     raise APIError(f"Unexpected response format while reading {what}", response_body=data)
 
 
 def _data_rows(data, what: str) -> list:
-    """Return the ``data`` rows of an enveloped endpoint (``{"data": [...], ...}``)."""
+    """Return the ``data`` rows of an enveloped endpoint (``{"data": [...], ...}``).
+
+    The ``{"code": 204}`` marker maps to an empty list, and so does an object without a
+    ``data`` key. An object carrying an error ``code`` (anything but 200/204, compared as a
+    stripped string) raises ``APIError`` even when ``data`` holds a list or is empty: an
+    error is never an empty result. Anything else that is not an object raises ``APIError``.
+    """
     if is_no_content(data):
         return []
     if isinstance(data, dict):
+        code = data.get("code")
+        if code is not None and str(code).strip() not in ("200", "204"):
+            # An error code is never a valid result, whatever ``data`` holds (fail closed).
+            raise APIError(f"Error code in response while reading {what}", response_body=data)
         rows = data.get("data")
         if rows is None:
             return []
@@ -124,6 +161,31 @@ def _check_paging(page: int, size: int) -> None:
     undefined results, so refuse them here."""
     require_positive(page, "page")
     require_positive(size, "size")
+
+
+_INDEX_SUMMARY_DATE = re.compile(r"[0-9]{4}/[0-9]{2}/[0-9]{2}")
+
+
+def _require_index_summary_date(trading_date: object) -> None:
+    """Fail early when ``tradingDate`` is not a real ``yyyy/MM/dd`` date, as the server's
+    ``IndexSummaryValidator`` would (it answers 400213): exactly four, two and two ASCII digits,
+    a day that exists in that month, year 0001-9999 (``datetime`` takes the same range).
+
+    Not ``parse_date_arg``: ``strptime`` also takes ``2026/1/5`` and non-ASCII digits, which the
+    server refuses. The value is echoed only as short printable text.
+    """
+    if isinstance(trading_date, str) and _INDEX_SUMMARY_DATE.fullmatch(trading_date):
+        try:
+            datetime(int(trading_date[:4]), int(trading_date[5:7]), int(trading_date[8:]))
+            return
+        except ValueError:
+            pass
+    if isinstance(trading_date, str):
+        cut = "..." if len(trading_date) > 32 else ""
+        shown = "'" + re.sub(r"[^ -~]", "?", trading_date[:32]) + cut + "'"
+    else:
+        shown = f"a {type(trading_date).__name__}"
+    raise ValidationError(f"tradingDate must be formatted YYYY/MM/DD, got {shown}")
 
 
 def _clamp_future_end(timeframe: Timeframe, from_date: str, to_date: str) -> str:
@@ -335,12 +397,10 @@ class AsyncMarketDataService:
     def __init__(self, rest_client: AsyncRestClient):
         """Initialize the service with an async REST client."""
         self._rest = rest_client
+        # Limits of the OHLC file downloads (file size, time per file, request count, tries).
+        self.download_limits = DownloadLimits()
 
     # -- OHLC internal ------------------------------------------------
-
-    async def _download_ohlc(self, symbol: str, timeframe: Timeframe) -> dict:
-        """Download bulk OHLC data for a symbol (not implemented)."""
-        raise NotImplementedError("OHLC download is not implemented yet")
 
     async def _get_ohlc(
         self,
@@ -418,33 +478,190 @@ class AsyncMarketDataService:
 
     # -- OHLC public (all preserved) -----------------------------------
 
-    async def download_ohlc_1minute(self, symbol: str) -> dict:
-        """Download bulk 1-minute OHLC data for a symbol.
+    async def download_ohlc_by_date(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        date: str,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the OHLC file(s) that cover one day.
+
+        Same as ``download_ohlc_by_range(symbol, timeframe, date, date, dest_dir)``.
 
         Args:
-            symbol: Ticker symbol, e.g. "VNM".
-        Returns:
-            Raw OHLC payload.
-        Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
-        """
-        return await self._download_ohlc(symbol, Timeframe.MINUTE_1)
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            timeframe: ``Timeframe.MINUTE_1`` or ``Timeframe.MINUTE_15``. ``1d`` is refused (use
+                ``download_ohlc_daily_history``).
+            date: Day, formatted ``YYYY/MM/DD`` exactly; not later than today (UTC+7).
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it; True replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
 
-    async def download_ohlc_1day(self, symbol: str) -> dict:
-        """Download bulk 1-day OHLC data for a symbol.
+        Returns:
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
+        Raises:
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
+        """
+        lim = resolve_limits(limits, self.download_limits)
+        return await run_async(
+            self._rest,
+            lim,
+            plan_by_date(symbol, timeframe, date, dest_dir, overwrite, lim),
+        )
+
+    async def download_ohlc_by_range(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        from_date: str,
+        to_date: str,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the OHLC files that cover a date range, as Parquet files on disk.
+
+        The SDK calls ``GET data/file`` for the file list, then ``GET data/download`` for each
+        file, one after the other. 1m files are weekly: a long range is cut into requests of at
+        most two calendar months, and a week two requests both return is downloaded once. 15m
+        files are monthly (one request). Files are written whole: a file covers its full week or
+        month, so it can hold days outside the range (each result says which days in
+        ``period_start``/``period_end``); the SDK does not read Parquet, so filter them yourself.
 
         Args:
-            symbol: Ticker symbol, e.g. "VNM".
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            timeframe: ``Timeframe.MINUTE_1`` or ``Timeframe.MINUTE_15``. ``1d`` is refused (use
+                ``download_ohlc_daily_history``).
+            from_date: First day, ``YYYY/MM/DD`` exactly.
+            to_date: Last day, ``YYYY/MM/DD`` exactly; not before ``from_date`` and not later
+                than today (UTC+7). A 1m range needing more than 60 requests is refused.
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it (the file of the current week/month may then lack the newest
+                data: pass True to refresh it); True replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
+
         Returns:
-            Raw OHLC payload.
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
         Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
         """
-        return await self._download_ohlc(symbol, Timeframe.DAY_1)
+        lim = resolve_limits(limits, self.download_limits)
+        return await run_async(
+            self._rest,
+            lim,
+            plan_by_range(
+                symbol, timeframe, from_date, to_date, dest_dir, overwrite, lim
+            ),
+        )
+
+    async def download_ohlc_by_year(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        year: int,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the OHLC files that cover one calendar year.
+
+        Same as ``download_ohlc_by_range`` from ``YYYY/01/01`` to ``YYYY/12/31``; for the current
+        year (UTC+7) the end is today. A year with no data returns an empty list.
+
+        Args:
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            timeframe: ``Timeframe.MINUTE_1`` or ``Timeframe.MINUTE_15``. ``1d`` is refused (use
+                ``download_ohlc_daily_history``).
+            year: Integer 1-9999, not later than the current year (UTC+7). Not a bool or str.
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it; True replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
+
+        Returns:
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
+        Raises:
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
+        """
+        lim = resolve_limits(limits, self.download_limits)
+        return await run_async(
+            self._rest,
+            lim,
+            plan_by_year(symbol, timeframe, year, dest_dir, overwrite, lim),
+        )
+
+    async def download_ohlc_daily_history(
+        self,
+        symbol: str,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the whole 1d OHLC history of a symbol as one Parquet file.
+
+        One request without dates: the file holds the entire history, so ``period_start`` and
+        ``period_end`` of the result are None. The file is named ``<SYMBOL>.parquet``.
+
+        Args:
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it (it may then lack the newest data: pass True to refresh it); True
+                replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
+
+        Returns:
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
+        Raises:
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
+        """
+        lim = resolve_limits(limits, self.download_limits)
+        return await run_async(
+            self._rest,
+            lim,
+            plan_daily(symbol, dest_dir, overwrite, lim),
+        )
 
     async def get_ohlc_1minute(self, symbol: str) -> list[OHLCData]:
         """Get 1-minute OHLC bars for the latest trading day.
@@ -781,10 +998,12 @@ class AsyncMarketDataService:
         Returns:
             The index summary, or None if not found.
         Raises:
-            ValidationError: If index or trading_date is empty.
+            ValidationError: If index or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(index, "index")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = await self._get_index_summary(index=index, trading_date=trading_date)
         return result[0] if result else None
 
@@ -815,10 +1034,12 @@ class AsyncMarketDataService:
         Returns:
             The board summary, or None if not found.
         Raises:
-            ValidationError: If board or trading_date is empty.
+            ValidationError: If board or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(board, "board")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = await self._get_index_summary(board=board, trading_date=trading_date)
         return result[0] if result else None
 
@@ -1110,12 +1331,10 @@ class MarketDataService:
     def __init__(self, rest_client: RestClient):
         """Initialize the service with a synchronous REST client."""
         self._rest = rest_client
+        # Limits of the OHLC file downloads (file size, time per file, request count, tries).
+        self.download_limits = DownloadLimits()
 
     # -- OHLC internal ------------------------------------------------
-
-    def _download_ohlc(self, symbol: str, timeframe: Timeframe) -> dict:
-        """Download bulk OHLC data for a symbol (not implemented)."""
-        raise NotImplementedError("OHLC download is not implemented yet")
 
     def _get_ohlc(
         self,
@@ -1193,33 +1412,190 @@ class MarketDataService:
 
     # -- OHLC public (all preserved) -----------------------------------
 
-    def download_ohlc_1minute(self, symbol: str) -> dict:
-        """Download bulk 1-minute OHLC data for a symbol.
+    def download_ohlc_by_date(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        date: str,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the OHLC file(s) that cover one day.
+
+        Same as ``download_ohlc_by_range(symbol, timeframe, date, date, dest_dir)``.
 
         Args:
-            symbol: Ticker symbol, e.g. "VNM".
-        Returns:
-            Raw OHLC payload.
-        Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
-        """
-        return self._download_ohlc(symbol, Timeframe.MINUTE_1)
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            timeframe: ``Timeframe.MINUTE_1`` or ``Timeframe.MINUTE_15``. ``1d`` is refused (use
+                ``download_ohlc_daily_history``).
+            date: Day, formatted ``YYYY/MM/DD`` exactly; not later than today (UTC+7).
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it; True replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
 
-    def download_ohlc_1day(self, symbol: str) -> dict:
-        """Download bulk 1-day OHLC data for a symbol.
+        Returns:
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
+        Raises:
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
+        """
+        lim = resolve_limits(limits, self.download_limits)
+        return run_sync(
+            self._rest,
+            lim,
+            plan_by_date(symbol, timeframe, date, dest_dir, overwrite, lim),
+        )
+
+    def download_ohlc_by_range(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        from_date: str,
+        to_date: str,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the OHLC files that cover a date range, as Parquet files on disk.
+
+        The SDK calls ``GET data/file`` for the file list, then ``GET data/download`` for each
+        file, one after the other. 1m files are weekly: a long range is cut into requests of at
+        most two calendar months, and a week two requests both return is downloaded once. 15m
+        files are monthly (one request). Files are written whole: a file covers its full week or
+        month, so it can hold days outside the range (each result says which days in
+        ``period_start``/``period_end``); the SDK does not read Parquet, so filter them yourself.
 
         Args:
-            symbol: Ticker symbol, e.g. "VNM".
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            timeframe: ``Timeframe.MINUTE_1`` or ``Timeframe.MINUTE_15``. ``1d`` is refused (use
+                ``download_ohlc_daily_history``).
+            from_date: First day, ``YYYY/MM/DD`` exactly.
+            to_date: Last day, ``YYYY/MM/DD`` exactly; not before ``from_date`` and not later
+                than today (UTC+7). A 1m range needing more than 60 requests is refused.
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it (the file of the current week/month may then lack the newest
+                data: pass True to refresh it); True replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
+
         Returns:
-            Raw OHLC payload.
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
         Raises:
-            NotImplementedError: Bulk OHLC download is not implemented yet. The server has no
-                ``data/file`` endpoint yet (its final response shape is undecided), so this
-                stays unimplemented on purpose.
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
         """
-        return self._download_ohlc(symbol, Timeframe.DAY_1)
+        lim = resolve_limits(limits, self.download_limits)
+        return run_sync(
+            self._rest,
+            lim,
+            plan_by_range(
+                symbol, timeframe, from_date, to_date, dest_dir, overwrite, lim
+            ),
+        )
+
+    def download_ohlc_by_year(
+        self,
+        symbol: str,
+        timeframe: Timeframe,
+        year: int,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the OHLC files that cover one calendar year.
+
+        Same as ``download_ohlc_by_range`` from ``YYYY/01/01`` to ``YYYY/12/31``; for the current
+        year (UTC+7) the end is today. A year with no data returns an empty list.
+
+        Args:
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            timeframe: ``Timeframe.MINUTE_1`` or ``Timeframe.MINUTE_15``. ``1d`` is refused (use
+                ``download_ohlc_daily_history``).
+            year: Integer 1-9999, not later than the current year (UTC+7). Not a bool or str.
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it; True replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
+
+        Returns:
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
+        Raises:
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
+        """
+        lim = resolve_limits(limits, self.download_limits)
+        return run_sync(
+            self._rest,
+            lim,
+            plan_by_year(symbol, timeframe, year, dest_dir, overwrite, lim),
+        )
+
+    def download_ohlc_daily_history(
+        self,
+        symbol: str,
+        dest_dir: str | os.PathLike[str],
+        *,
+        overwrite: bool = False,
+        limits: DownloadLimits | None = None,
+    ) -> list[OHLCFile]:
+        """Download the whole 1d OHLC history of a symbol as one Parquet file.
+
+        One request without dates: the file holds the entire history, so ``period_start`` and
+        ``period_end`` of the result are None. The file is named ``<SYMBOL>.parquet``.
+
+        Args:
+            symbol: Ticker symbol, 1-12 ASCII letters or digits (sent upper-case), e.g. "VNM".
+            dest_dir: Directory to write into; created when missing.
+            overwrite: Keyword only. False (default) keeps a file already on disk and does not
+                download it (it may then lack the newest data: pass True to refresh it); True
+                replaces it.
+            limits: Keyword only. ``DownloadLimits`` for this call (file size, requests, time
+                per file, all tries together); None (default) uses ``download_limits``.
+
+        Returns:
+            One ``OHLCFile`` per file (path, symbol, timeframe, period, size, already_existed),
+            oldest period first; an empty list when the server has no data. No link or token.
+        Raises:
+            ValidationError: On a bad symbol, timeframe, date, year, ``dest_dir``, ``overwrite`` or
+                ``limits`` (nothing is sent), or when ``dest_dir`` cannot be created or written to
+                or the target is not a regular file.
+            APIError: On a server error, an unexpected answer, a download link that is not
+                allowed, an empty or oversize file or a failed transfer; AuthenticationError,
+                ForbiddenError or RateLimitError as the server answers. A failure stops the call;
+                files already finished stay, and a rerun with ``overwrite=False`` skips them.
+        """
+        lim = resolve_limits(limits, self.download_limits)
+        return run_sync(
+            self._rest,
+            lim,
+            plan_daily(symbol, dest_dir, overwrite, lim),
+        )
 
     def get_ohlc_1minute(self, symbol: str) -> list[OHLCData]:
         """Get 1-minute OHLC bars for the latest trading day.
@@ -1556,10 +1932,12 @@ class MarketDataService:
         Returns:
             The index summary, or None if not found.
         Raises:
-            ValidationError: If index or trading_date is empty.
+            ValidationError: If index or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(index, "index")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = self._get_index_summary(index=index, trading_date=trading_date)
         return result[0] if result else None
 
@@ -1590,10 +1968,12 @@ class MarketDataService:
         Returns:
             The board summary, or None if not found.
         Raises:
-            ValidationError: If board or trading_date is empty.
+            ValidationError: If board or trading_date is empty, or trading_date is not a real
+                date in ``YYYY/MM/DD`` form (checked before any request).
         """
         require_non_empty(board, "board")
         require_non_empty(trading_date, "tradingDate")
+        _require_index_summary_date(trading_date)
         result = self._get_index_summary(board=board, trading_date=trading_date)
         return result[0] if result else None
 

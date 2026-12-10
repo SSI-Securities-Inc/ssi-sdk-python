@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
 from ssi_sdk.constant import DEFAULT_PAGE, DEFAULT_SIZE
 from ssi_sdk.enums import Board, Timeframe
+from ssi_sdk.exceptions import ValidationError
 from ssi_sdk.utils import to_float, to_int, to_number, to_opt_float, to_opt_int
 
 
@@ -27,12 +29,31 @@ def _blank_to_none(value: Any) -> Any:
     return None if value is None or (isinstance(value, str) and not value.strip()) else value
 
 
+def _raw_text(value: Any) -> str:
+    """The exact text of a numeric field as the server sent it, for the ``*_raw`` fields.
+
+    A string is returned unchanged (the server sends decimals as strings, for example
+    ``"12345678901234567.89"``). A JSON number gives its own text: an ``int`` its exact digits,
+    a ``float`` its ``repr`` (digits the parser already dropped cannot be recovered). Missing,
+    ``None``, ``bool``, non-finite, list and dict values give ``""``.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value) if value == value and value not in (float("inf"), float("-inf")) else ""
+    return ""
+
+
 @dataclass
 class DownloadDataRequest:
     """Bulk download data request.
 
-    Deprecated: the server has no ``data/file`` endpoint yet and its final response shape
-    (``dataLink`` vs ``files[]``) is undecided, so nothing uses this model. Do not build on it.
+    Deprecated and unused. File downloads go through the ``download_ohlc_by_*`` methods, which
+    return ``OHLCFile`` results. Do not build on this model.
     """
 
     symbol: str = ""
@@ -111,6 +132,37 @@ class OHLCRequest:
 
 
 @dataclass
+class OHLCFile:
+    """One OHLC Parquet file the SDK downloaded (or found already on disk).
+
+    It holds no download link and no token. The file is the server's file as is: a 1m file
+    covers a whole week and a 15m file a whole month, so it can hold days outside the range
+    you asked for (filter by the time column yourself; the SDK does not read Parquet).
+
+    Attributes:
+        path: Absolute path of the file, inside the ``dest_dir`` you gave.
+        symbol: Upper-case ticker symbol.
+        timeframe: ``Timeframe.MINUTE_1``, ``MINUTE_15`` or ``DAY_1`` (daily history).
+        period_start: First day the file covers (1m: Monday of its week; 15m: first of its
+            month); None for daily history, which has no period.
+        period_end: Last day the file covers (1m: Sunday; 15m: last of the month); None for
+            daily history.
+        size_bytes: Bytes written, or the size of the existing file when ``already_existed``.
+        already_existed: True when the file was already there and ``overwrite`` was False, so
+            nothing was downloaded; False when it was downloaded now (also when it replaced an
+            older file with ``overwrite=True``).
+    """
+
+    path: str
+    symbol: str
+    timeframe: Timeframe
+    period_start: date | None
+    period_end: date | None
+    size_bytes: int
+    already_existed: bool
+
+
+@dataclass
 class OHLCData:
     """OHLC data result.
 
@@ -124,6 +176,13 @@ class OHLCData:
         close_price: Closing/last price.
         volume: Traded volume.
         value: Traded value.
+        open_price_raw, high_price_raw, low_price_raw, close_price_raw, volume_raw, value_raw:
+            The server's exact text for the matching number (``""`` when absent). ``volume`` is
+            an ``int`` (truncated), so use ``volume_raw`` if the server sends a fractional volume.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     symbol: str
@@ -134,6 +193,12 @@ class OHLCData:
     close_price: float | int
     volume: int
     value: float | int
+    open_price_raw: str = ""
+    high_price_raw: str = ""
+    low_price_raw: str = ""
+    close_price_raw: str = ""
+    volume_raw: str = ""
+    value_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[OHLCData]:
@@ -154,6 +219,12 @@ class OHLCData:
                 close_price=to_number(item.get("close", 0.0)),
                 volume=to_int(item.get("volume", 0)),
                 value=to_number(item.get("value", 0.0)),
+                open_price_raw=_raw_text(item.get("open")),
+                high_price_raw=_raw_text(item.get("high")),
+                low_price_raw=_raw_text(item.get("low")),
+                close_price_raw=_raw_text(item.get("close")),
+                volume_raw=_raw_text(item.get("volume")),
+                value_raw=_raw_text(item.get("value")),
             )
             for item in data
         ]
@@ -255,6 +326,14 @@ class MarketIndexSummary:
             ``parse_date``).
         total_buy_foreign: Foreign buy volume.
         total_sell_foreign: Foreign sell volume.
+        <field>_raw: For each of the 14 decimal fields above (``total_trade_value``,
+            ``index_change_percent``, ``total_buy_foreign`` ...), the server's exact text
+            (``""`` when absent). Integer counters (``total_trade``, ``total_advance_stock`` ...)
+            have no ``_raw``.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     trading_date: str
@@ -282,6 +361,20 @@ class MarketIndexSummary:
     total_sell_foreign_value: float | None = None
     net_purchases_foreign_volume: float | None = None
     net_purchases_foreign_value: float | None = None
+    total_trade_value_raw: str = ""
+    total_match_value_raw: str = ""
+    total_deal_value_raw: str = ""
+    index_change_raw: str = ""
+    index_change_percent_raw: str = ""
+    index_value_raw: str = ""
+    total_prop_buy_value_raw: str = ""
+    total_prop_sell_value_raw: str = ""
+    total_buy_foreign_raw: str = ""
+    total_buy_foreign_value_raw: str = ""
+    total_sell_foreign_raw: str = ""
+    total_sell_foreign_value_raw: str = ""
+    net_purchases_foreign_volume_raw: str = ""
+    net_purchases_foreign_value_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[MarketIndexSummary]:
@@ -321,6 +414,20 @@ class MarketIndexSummary:
                     item.get("netPurchasesForeignVolume")
                 ),
                 net_purchases_foreign_value=to_opt_float(item.get("netPurchasesForeignValue")),
+                total_trade_value_raw=_raw_text(item.get("totalTradeValue")),
+                total_match_value_raw=_raw_text(item.get("totalMatchValue")),
+                total_deal_value_raw=_raw_text(item.get("totalDealValue")),
+                index_change_raw=_raw_text(item.get("indexChange")),
+                index_change_percent_raw=_raw_text(item.get("indexChangePercentage")),
+                index_value_raw=_raw_text(item.get("indexValue")),
+                total_prop_buy_value_raw=_raw_text(item.get("totalPropBuyValue")),
+                total_prop_sell_value_raw=_raw_text(item.get("totalPropSellValue")),
+                total_buy_foreign_raw=_raw_text(item.get("totalBuyForeign")),
+                total_buy_foreign_value_raw=_raw_text(item.get("totalBuyForeignValue")),
+                total_sell_foreign_raw=_raw_text(item.get("totalSellForeign")),
+                total_sell_foreign_value_raw=_raw_text(item.get("totalSellForeignValue")),
+                net_purchases_foreign_volume_raw=_raw_text(item.get("netPurchasesForeignVolume")),
+                net_purchases_foreign_value_raw=_raw_text(item.get("netPurchasesForeignValue")),
             )
             for item in data
         ]
@@ -360,13 +467,26 @@ class SecuritiesInfoRequest:
 class SecuritiesInfo:
     """Securities information.
 
+    .. deprecated:: 3.4.2
+        ``index`` is deprecated: the ``securitiesInfo`` response has no index field, so the
+        server never sends it and it is always ``None``. The field is kept (removing it
+        would be a breaking change) and reading it raises no warning.
+
     Attributes:
         symbol: Ticker symbol.
         board: Exchange board: a ``Board``, or the raw string for an unknown board.
-        index: Index code, e.g. ``"VN30"``.
+        index: Deprecated. The server does not send this field, so it is always ``None``
+            (the ``index`` filter of the request is not echoed back).
         lot_size: Trading lot size.
         listed_shares: Number of listed shares.
         stock_type: Security type code.
+        <field>_raw: For each of ``cw_exercise_price``, ``cw_execution_ratio``, ``i_index``,
+            ``i_nav``, ``open_interest`` and ``settlement_price``, the server's exact text
+            (``""`` when absent or empty). ``lot_size`` and ``listed_shares`` have no ``_raw``.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     symbol: str
@@ -389,6 +509,12 @@ class SecuritiesInfo:
     open_interest: float | None = None
     settlement_price: float | None = None
     stock_type: str | None = None
+    cw_exercise_price_raw: str = ""
+    cw_execution_ratio_raw: str = ""
+    i_index_raw: str = ""
+    i_nav_raw: str = ""
+    open_interest_raw: str = ""
+    settlement_price_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[SecuritiesInfo]:
@@ -422,6 +548,12 @@ class SecuritiesInfo:
                 open_interest=to_opt_float(item.get("openInterest")),
                 settlement_price=to_opt_float(item.get("settlementPrice")),
                 stock_type=_blank_to_none(item.get("stockType")),
+                cw_exercise_price_raw=_raw_text(item.get("cwExercisePrice")),
+                cw_execution_ratio_raw=_raw_text(item.get("cwExecutionRatio")),
+                i_index_raw=_raw_text(item.get("iIndex")),
+                i_nav_raw=_raw_text(item.get("iNav")),
+                open_interest_raw=_raw_text(item.get("openInterest")),
+                settlement_price_raw=_raw_text(item.get("settlementPrice")),
             )
             for item in data
         ]
@@ -619,6 +751,13 @@ class SecuritiesSummaryRequest:
 class SecuritiesSummary:
     """Securities summary information.
 
+    .. deprecated:: 3.4.2
+        ``ceiling``, ``floor`` and ``ref_price`` are deprecated: the ``securitiesSummary``
+        response has no such fields, so the server never sends them and they are always
+        ``None``. Use ``get_master_data()`` for the ceiling, floor and reference price. The
+        fields are kept (removing them would be a breaking change) and reading them raises
+        no warning.
+
     Attributes:
         symbol: Ticker symbol.
         trading_date: Trading date as the server formats it (varies by endpoint; see
@@ -627,9 +766,20 @@ class SecuritiesSummary:
         high_price: Highest price.
         low_price: Lowest price.
         close_price: Closing/last price.
-        ceiling: Not sent by ``securitiesSummary`` (stays 0); use ``get_master_data()``.
-        floor: Not sent by ``securitiesSummary`` (stays 0); use ``get_master_data()``.
-        ref_price: Not sent by ``securitiesSummary`` (stays 0); use ``get_master_data()``.
+        ceiling: Deprecated. The server does not send it, so it is always ``None``; use
+            ``get_master_data()``.
+        floor: Deprecated. The server does not send it, so it is always ``None``; use
+            ``get_master_data()``.
+        ref_price: Deprecated. The server does not send it, so it is always ``None``; use
+            ``get_master_data()``.
+        <field>_raw: For each of the 15 decimal fields (``price_change``, ``open_price``,
+            ``average_price``, ``total_match_value``, ``open_interest`` ...), the server's exact
+            text (``""`` when absent). Integer counters (``total_match``, ``total_buy`` ...)
+            have no ``_raw``; ``ceiling``, ``floor`` and ``ref_price`` have none either.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     symbol: str
@@ -660,6 +810,21 @@ class SecuritiesSummary:
     ceiling: float | None = None
     floor: float | None = None
     ref_price: float | None = None
+    price_change_raw: str = ""
+    price_change_percent_raw: str = ""
+    open_price_raw: str = ""
+    high_price_raw: str = ""
+    low_price_raw: str = ""
+    close_price_raw: str = ""
+    average_price_raw: str = ""
+    total_match_value_raw: str = ""
+    total_trade_buy_raw: str = ""
+    total_trade_sell_raw: str = ""
+    total_foreign_buy_value_raw: str = ""
+    total_foreign_sell_value_raw: str = ""
+    total_deal_value_raw: str = ""
+    open_interest_raw: str = ""
+    settlement_price_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[SecuritiesSummary]:
@@ -700,6 +865,59 @@ class SecuritiesSummary:
                 ceiling=to_opt_float(item.get("ceiling")),
                 floor=to_opt_float(item.get("floor")),
                 ref_price=to_opt_float(item.get("refPrice")),
+                price_change_raw=_raw_text(item.get("priceChange")),
+                price_change_percent_raw=_raw_text(item.get("priceChangePercentage")),
+                open_price_raw=_raw_text(item.get("open")),
+                high_price_raw=_raw_text(item.get("high")),
+                low_price_raw=_raw_text(item.get("low")),
+                close_price_raw=_raw_text(item.get("close")),
+                average_price_raw=_raw_text(item.get("average")),
+                total_match_value_raw=_raw_text(item.get("totalMatchValue")),
+                total_trade_buy_raw=_raw_text(item.get("totalTradeBuy")),
+                total_trade_sell_raw=_raw_text(item.get("totalTradeSell")),
+                total_foreign_buy_value_raw=_raw_text(item.get("totalForeignBuyValue")),
+                total_foreign_sell_value_raw=_raw_text(item.get("totalForeignSellValue")),
+                total_deal_value_raw=_raw_text(item.get("totalDealValue")),
+                open_interest_raw=_raw_text(item.get("openInterest")),
+                settlement_price_raw=_raw_text(item.get("settlementPrice")),
             )
             for item in data
         ]
+
+
+@dataclass
+class DownloadLimits:
+    """Limits of one OHLC file download call (pass as ``limits=`` or set ``download_limits``).
+
+    The defaults are the SDK's own proposals. Public options are ``max_file_bytes``,
+    ``max_requests`` and ``file_deadline_s``; each can differ per call (the ``limits`` argument
+    of the ``download_ohlc_*`` methods) and the service's ``download_limits`` is the default.
+
+    Attributes:
+        max_file_bytes: A file larger than this is cancelled (default 2 GiB).
+        max_requests: A 1m range needing more ``GET data/file`` requests than this is refused
+            before any request is sent (default 60, about ten years).
+        file_deadline_s: Total time allowed for one file, in seconds, all tries together
+            (default 30 minutes). When it runs out the call fails; it is not retried and no new
+            link is asked for.
+        max_attempts: INTERNAL, not part of the public API (may change or go away): tries per
+            file over every retryable failure (default 3).
+        chunk_size: INTERNAL, not part of the public API (may change or go away): bytes read
+            from the body at a time (default 1 MiB).
+    """
+
+    max_file_bytes: int = 2 * 1024**3
+    max_requests: int = 60
+    file_deadline_s: float = 30 * 60
+    max_attempts: int = 3
+    chunk_size: int = 1024 * 1024
+
+    def validate(self) -> None:
+        """Refuse a non-positive or non-numeric limit."""
+        for name in ("max_file_bytes", "max_requests", "max_attempts", "chunk_size"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValidationError(f"{name} must be a positive integer")
+        value = self.file_deadline_s
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+            raise ValidationError("file_deadline_s must be a positive number")

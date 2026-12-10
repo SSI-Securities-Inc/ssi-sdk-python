@@ -13,6 +13,7 @@ remaining quota (``client.rate_limit``) and the client waits for the reset when 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from ssi_sdk.config import Config
@@ -20,6 +21,7 @@ from ssi_sdk.enums import FCOStatusLike, FCOTypeLike, OrderSide, OrderType
 from ssi_sdk.exceptions import ValidationError
 from ssi_sdk.models import (
     BatchCancelOrderItem,
+    BatchOrderResponse,
     BatchPlaceOrderItem,
     BullBearParams,
     CancelOrderResponse,
@@ -35,6 +37,7 @@ from ssi_sdk.models import (
     StopParams,
     TrailingStopParams,
 )
+from ssi_sdk.models.trading_ws_ack import SubscribeAckResult
 from ssi_sdk.services.trading import (
     _build_batch_cancel,
     _build_batch_place,
@@ -44,6 +47,7 @@ from ssi_sdk.services.trading import (
     _build_modify_order,
     _build_place_order,
 )
+from ssi_sdk.transport.close_info import CloseInfo
 from ssi_sdk.transport.trading_ws import (
     AsyncTradingWSClient,
     TradingWSClient,
@@ -51,7 +55,6 @@ from ssi_sdk.transport.trading_ws import (
 )
 from ssi_sdk.utils import (
     get_device_id,
-    parse_date_arg,
     require_date_range,
     require_non_empty,
     require_non_negative,
@@ -81,6 +84,19 @@ def _as_dict(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+_MAX_PAGE_ARG = 2**53 - 1  # the largest integer the JSON/JS side holds exactly
+
+
+def _page_arg(value: Any, name: str, default: int) -> int:
+    """``None`` is the default; otherwise an integer in ``[1, 2**53 - 1]`` (``bool`` is not one).
+    The message is fixed on purpose: it never echoes the value."""
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_PAGE_ARG:
+        raise ValidationError(f"{name} must be an integer >= 1")
+    return value
+
+
 class AsyncTradingWSService:
     """Order entry and queries over the trading WebSocket (async).
 
@@ -100,6 +116,22 @@ class AsyncTradingWSService:
         """The underlying socket client: set ``client.on_event`` to receive events and acks
         that carry no command id, and read ``client.rate_limit``."""
         return self._ws
+
+    @property
+    def on_close(self) -> Callable[[CloseInfo], Any] | None:
+        """Callback ``f(CloseInfo)`` called once when the server (or the network) ends the
+        connection; not called for a ``close()`` you start. A coroutine function is scheduled.
+        The reason text is informational, not a contract."""
+        return self._ws.on_close
+
+    @on_close.setter
+    def on_close(self, callback: Callable[[CloseInfo], Any] | None) -> None:
+        self._ws.on_close = callback
+
+    @property
+    def last_close_info(self) -> CloseInfo | None:
+        """Close code + reason of the last server-side close (``None`` before the first)."""
+        return self._ws.last_close_info
 
     async def close(self) -> None:
         """Close the socket and wake any waiting request (call it when you are done)."""
@@ -241,7 +273,7 @@ class AsyncTradingWSService:
 
         Args:
             orders: Order items (see the item type); at most ``Config.max_batch_orders``
-                (default 20), validated as a whole.
+                (SDK default 20, the server's limit may differ), validated as a whole.
 
         Returns:
             ``TradingWSResponse`` (``status``, ``result``, ``rate_limit``) of the first response
@@ -261,7 +293,7 @@ class AsyncTradingWSService:
 
         Args:
             orders: Order items (see the item type); at most ``Config.max_batch_orders``
-                (default 20), validated as a whole.
+                (SDK default 20, the server's limit may differ), validated as a whole.
 
         Returns:
             ``TradingWSResponse`` (``status``, ``result``, ``rate_limit``) of the first response
@@ -274,6 +306,65 @@ class AsyncTradingWSService:
         """
         request = _build_batch_cancel(orders, self._config)
         return await self._ws.request("order.batchCancel", request.to_dict())
+
+    async def place_batch_orders(self, orders: list[BatchPlaceOrderItem]) -> BatchOrderResponse:
+        """Typed form of ``batch_new_orders`` (``order.batchNew``): same input, same frame.
+
+        ``batch_new_orders`` is unchanged and still returns the raw ``TradingWSResponse``.
+
+        ``success=True`` on an item only means the server **received** the order (status
+        ``PD``); the real outcome of each order arrives later on the ``order.<account>`` event
+        stream (``subscribe_order_events``). ``success=False`` carries ``error_code`` /
+        ``error_message``. Parsing is tolerant: a missing, ``null`` or unexpected ``result`` /
+        ``results`` gives an empty list (it never raises), and ``success`` is ``True`` only for a
+        real JSON ``true``.
+
+        Args:
+            orders: Order items, validated as a whole, with the same size limit as the raw
+                form (``Config.max_batch_orders``).
+
+        Returns:
+            ``BatchOrderResponse`` (the REST model): ``batch_request_id`` and ``results``, one
+            ``BatchOrderResult`` per order (``client_request_id``, ``order_id`` (may be empty),
+            ``status``, ``success``, ``error_code``, ``error_message``).
+
+        Raises:
+            ValidationError: A field is invalid (nothing is sent).
+            TradingWSError: The server answers with an error frame.
+            WebSocketError: Not connected, timed out (never retried) or the connection closed.
+        """
+        response = await self._ws.request(
+            "order.batchNew", _build_batch_place(orders, self._config).to_dict()
+        )
+        return BatchOrderResponse.from_dict(_as_dict(response.result))
+
+    async def cancel_batch_orders(self, orders: list[BatchCancelOrderItem]) -> BatchOrderResponse:
+        """Typed form of ``batch_cancel_orders`` (``order.batchCancel``): same input, same frame.
+
+        ``batch_cancel_orders`` is unchanged and still returns the raw ``TradingWSResponse``.
+
+        ``success=True`` on an item only means the server **received** the cancel; the real
+        outcome arrives on the ``order.<account>`` event stream. Each item also carries
+        ``client_cancel_id`` and ``order_id``. Parsing is tolerant (a missing, ``null`` or
+        unexpected ``result`` / ``results`` gives an empty list) and ``success`` is strict (only a
+        real JSON ``true``).
+
+        Args:
+            orders: Order items, validated as a whole, with the same size limit as the raw
+                form (``Config.max_batch_orders``).
+
+        Returns:
+            ``BatchOrderResponse`` (``batch_request_id``, ``results``).
+
+        Raises:
+            ValidationError: A field is invalid (nothing is sent).
+            TradingWSError: The server answers with an error frame.
+            WebSocketError: Not connected, timed out (never retried) or the connection closed.
+        """
+        response = await self._ws.request(
+            "order.batchCancel", _build_batch_cancel(orders, self._config).to_dict()
+        )
+        return BatchOrderResponse.from_dict(_as_dict(response.result))
 
     # -- FCO -----------------------------------------------------
 
@@ -346,13 +437,15 @@ class AsyncTradingWSService:
             process_status: Only this status (``FCOStatus`` or string); one value, not a list.
             symbol: Only this ticker.
             side: Only ``OrderSide.BUY`` / ``OrderSide.SELL``.
-            from_date: Start of the date filter, ``"YYYY/MM/DD HH:MM:SS"`` (a bare date works).
+            from_date: Start of the date filter, a date only: ``"YYYY/MM/DD"``. A value with a
+                time of day raises ``ValidationError`` (no frame is sent).
             to_date: End of the date filter, same format; must not precede ``from_date``.
             page_index: 1-based page number (server default 1).
             page_size: Rows per page (server default 10).
 
         Returns:
-            ``TradingWSResponse``; ``result`` holds the page (``data``, ``pagesCount``...).
+            ``TradingWSResponse``; ``result`` holds the page (``data`` and the paging fields).
+            ``pagesCount`` may be missing: the server's ``fco.list`` handler does not set it.
 
         Raises:
             ValidationError: A filter is invalid (nothing is sent).
@@ -375,23 +468,36 @@ class AsyncTradingWSService:
         )
         return await self._ws.request("fco.list", params)
 
-    async def fco_order_book(self, fco_id: str) -> TradingWSResponse:
+    async def fco_order_book(
+        self, fco_id: str, page_index: int = 1, page_size: int = 10
+    ) -> TradingWSResponse:
         """Execution log of one conditional order (``fco.orderbook``).
 
         Args:
             fco_id: Id of the conditional order, as returned by ``place_fco_*``.
+            page_index: 1-based page number (default 1; ``None`` also means 1).
+            page_size: Rows per page (default 10; ``None`` also means 10). The server sets no
+                upper limit, so the SDK sets none.
 
         Returns:
             ``TradingWSResponse`` (``status``, ``result``, ``rate_limit``) of the first response
-            frame.
+            frame. ``result.pagesCount`` may be missing and, when the server sends it, it is the
+            total divided by the page size rounded down: do not use it for paging.
 
         Raises:
-            ValidationError: A field is invalid (nothing is sent).
+            ValidationError: A field is invalid, including a ``page_index`` / ``page_size`` that
+                is not an integer >= 1 (``bool`` and values above 2**53 - 1 are refused too);
+                nothing is sent.
             TradingWSError: The server answers with an error frame.
             WebSocketError: Not connected, timed out (never retried) or the connection closed.
         """
         require_non_empty(fco_id, "fcoId")
-        return await self._ws.request("fco.orderbook", FCOOrderBookRequest(fco_id=fco_id).to_dict())
+        request = FCOOrderBookRequest(
+            fco_id=fco_id,
+            page_index=_page_arg(page_index, "pageIndex", 1),
+            page_size=_page_arg(page_size, "pageSize", 10),
+        )
+        return await self._ws.request("fco.orderbook", request.to_dict())
 
     async def fco_status_history(self, fco_id: str) -> TradingWSResponse:
         """State transitions of one conditional order (``fco.statusHistory``, ``fco:get``).
@@ -469,6 +575,68 @@ class AsyncTradingWSService:
             WebSocketError: Not connected.
         """
         await self._ws.unsubscribe("TRADING", [_account_topic("portfolio", account_no)])
+
+    async def subscribe_order_events_with_ack(
+        self, account_no: str, timeout_ms: float | None = None
+    ) -> SubscribeAckResult:
+        """Subscribe to ``order.<account>`` events and WAIT for the server's ack.
+
+        Same behaviour as :meth:`subscribe_order_events` but for the server's ack and
+        returns it typed. See :meth:`AsyncTradingWSClient.subscribe_with_ack` for the ack matching, the
+        timeout (``timeout_ms``, default the client's ``request_timeout_ms``), the
+        one-at-a-time order and the errors. ``partial`` and ``rejected`` come from parsing the
+        ack TEXT (topic names are dropped, never returned or logged); ``message`` is built by
+        the SDK, never the server text (``unparsed`` is ``True`` when text was dropped).
+        :meth:`subscribe_order_events` is unchanged and does not wait.
+
+        Args:
+            account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
+                        ``8``).
+            timeout_ms: Milliseconds to wait for the ack; ``None`` uses the client's default.
+
+        Returns:
+            :class:`~ssi_sdk.models.trading_ws_ack.SubscribeAckResult`.
+
+        Raises:
+            ValidationError: ``account_no`` is empty, ``"*"`` or a list, or ``timeout_ms`` is
+                invalid (nothing is sent).
+            TradingWSError: The ack says ``status: "error"`` (``error_code == "SUBSCRIBE_ERROR"``).
+            WebSocketError: Not connected, no ack in time (not retried) or the connection closed.
+        """
+        return await self._ws.subscribe_with_ack(
+            "TRADING", [_account_topic("order", account_no)], timeout_ms
+        )
+
+    async def subscribe_portfolio_events_with_ack(
+        self, account_no: str, timeout_ms: float | None = None
+    ) -> SubscribeAckResult:
+        """Subscribe to ``portfolio.<account>`` events and WAIT for the server's ack.
+
+        Same behaviour as :meth:`subscribe_portfolio_events` but for the server's ack and
+        returns it typed. See :meth:`AsyncTradingWSClient.subscribe_with_ack` for the ack matching, the
+        timeout (``timeout_ms``, default the client's ``request_timeout_ms``), the
+        one-at-a-time order and the errors. ``partial`` and ``rejected`` come from parsing the
+        ack TEXT (topic names are dropped, never returned or logged); ``message`` is built by
+        the SDK, never the server text (``unparsed`` is ``True`` when text was dropped).
+        :meth:`subscribe_portfolio_events` is unchanged and does not wait.
+
+        Args:
+            account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
+                        ``8``).
+            timeout_ms: Milliseconds to wait for the ack; ``None`` uses the client's default.
+
+        Returns:
+            :class:`~ssi_sdk.models.trading_ws_ack.SubscribeAckResult`.
+
+        Raises:
+            ValidationError: ``account_no`` is empty, ``"*"`` or a list, or ``timeout_ms`` is
+                invalid (nothing is sent).
+            TradingWSError: The ack says ``status: "error"`` (``error_code == "SUBSCRIBE_ERROR"``).
+            WebSocketError: Not connected, no ack in time (not retried) or the connection closed.
+        """
+        return await self._ws.subscribe_with_ack(
+            "TRADING", [_account_topic("portfolio", account_no)], timeout_ms
+        )
 
     async def unsubscribe_all_events(self) -> None:
         """Drop every trading subscription of this socket (``UNSUBSCRIBE`` with no topics).
@@ -586,8 +754,12 @@ class AsyncTradingWSService:
         Args:
             account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
                         ``8``).
-            from_date: Start of the range, ``"YYYY/MM/DD"``; optional.
-            to_date: End of the range, ``"YYYY/MM/DD"``; optional, not before ``from_date``.
+            from_date: Start of the range, ``"YYYY/MM/DD"``; REQUIRED (the server rejects a
+                       request without it). The parameter keeps a ``None`` default only so
+                       the signature stays unchanged: a missing, blank or non-string value
+                       raises ``ValidationError`` before anything is sent.
+            to_date: End of the range, ``"YYYY/MM/DD"``; REQUIRED, not before ``from_date``.
+                     Same local check as ``from_date``.
             symbol: Only this ticker.
             order_status: Only this order status (``OrderStatus`` value, e.g. ``"FF"``).
             page_index: 1-based page number (server default applies when omitted).
@@ -598,18 +770,18 @@ class AsyncTradingWSService:
             frame.
 
         Raises:
-            ValidationError: A field is invalid (nothing is sent).
+            ValidationError: A field is invalid, or ``from_date``/``to_date`` is missing,
+                             blank, not a string, malformed or out of order (nothing is sent).
             TradingWSError: The server answers with an error frame.
             WebSocketError: Not connected, timed out (never retried) or the connection closed.
         """
         require_non_empty(account_no, "accountNo")
-        params: dict[str, Any] = {"accountNo": account_no}
-        if from_date is not None and to_date is not None:
-            require_date_range(from_date, to_date)
         for key, value in (("from", from_date), ("to", to_date)):
-            if value is not None:
-                parse_date_arg(value, key)
-                params[key] = value
+            require_non_empty(value, key)
+            if not isinstance(value, str):
+                raise ValidationError(f"{key} must be a string in YYYY/MM/DD format")
+        require_date_range(from_date, to_date)
+        params: dict[str, Any] = {"accountNo": account_no, "from": from_date, "to": to_date}
         for name, extra in (
             ("symbol", symbol),
             ("orderStatus", getattr(order_status, "value", order_status)),
@@ -639,6 +811,22 @@ class TradingWSService:
         """The underlying socket client: set ``client.on_event`` to receive events and acks
         that carry no command id, and read ``client.rate_limit``."""
         return self._ws
+
+    @property
+    def on_close(self) -> Callable[[CloseInfo], Any] | None:
+        """Callback ``f(CloseInfo)`` called once when the server (or the network) ends the
+        connection; not called for a ``close()`` you start. It runs on the SDK's reader thread:
+        keep it short. The reason text is informational, not a contract."""
+        return self._ws.on_close
+
+    @on_close.setter
+    def on_close(self, callback: Callable[[CloseInfo], Any] | None) -> None:
+        self._ws.on_close = callback
+
+    @property
+    def last_close_info(self) -> CloseInfo | None:
+        """Close code + reason of the last server-side close (``None`` before the first)."""
+        return self._ws.last_close_info
 
     def close(self) -> None:
         """Close the socket and wake any waiting request (call it when you are done)."""
@@ -780,7 +968,7 @@ class TradingWSService:
 
         Args:
             orders: Order items (see the item type); at most ``Config.max_batch_orders``
-                (default 20), validated as a whole.
+                (SDK default 20, the server's limit may differ), validated as a whole.
 
         Returns:
             ``TradingWSResponse`` (``status``, ``result``, ``rate_limit``) of the first response
@@ -800,7 +988,7 @@ class TradingWSService:
 
         Args:
             orders: Order items (see the item type); at most ``Config.max_batch_orders``
-                (default 20), validated as a whole.
+                (SDK default 20, the server's limit may differ), validated as a whole.
 
         Returns:
             ``TradingWSResponse`` (``status``, ``result``, ``rate_limit``) of the first response
@@ -813,6 +1001,65 @@ class TradingWSService:
         """
         request = _build_batch_cancel(orders, self._config)
         return self._ws.request("order.batchCancel", request.to_dict())
+
+    def place_batch_orders(self, orders: list[BatchPlaceOrderItem]) -> BatchOrderResponse:
+        """Typed form of ``batch_new_orders`` (``order.batchNew``): same input, same frame.
+
+        ``batch_new_orders`` is unchanged and still returns the raw ``TradingWSResponse``.
+
+        ``success=True`` on an item only means the server **received** the order (status
+        ``PD``); the real outcome of each order arrives later on the ``order.<account>`` event
+        stream (``subscribe_order_events``). ``success=False`` carries ``error_code`` /
+        ``error_message``. Parsing is tolerant: a missing, ``null`` or unexpected ``result`` /
+        ``results`` gives an empty list (it never raises), and ``success`` is ``True`` only for a
+        real JSON ``true``.
+
+        Args:
+            orders: Order items, validated as a whole, with the same size limit as the raw
+                form (``Config.max_batch_orders``).
+
+        Returns:
+            ``BatchOrderResponse`` (the REST model): ``batch_request_id`` and ``results``, one
+            ``BatchOrderResult`` per order (``client_request_id``, ``order_id`` (may be empty),
+            ``status``, ``success``, ``error_code``, ``error_message``).
+
+        Raises:
+            ValidationError: A field is invalid (nothing is sent).
+            TradingWSError: The server answers with an error frame.
+            WebSocketError: Not connected, timed out (never retried) or the connection closed.
+        """
+        response = self._ws.request(
+            "order.batchNew", _build_batch_place(orders, self._config).to_dict()
+        )
+        return BatchOrderResponse.from_dict(_as_dict(response.result))
+
+    def cancel_batch_orders(self, orders: list[BatchCancelOrderItem]) -> BatchOrderResponse:
+        """Typed form of ``batch_cancel_orders`` (``order.batchCancel``): same input, same frame.
+
+        ``batch_cancel_orders`` is unchanged and still returns the raw ``TradingWSResponse``.
+
+        ``success=True`` on an item only means the server **received** the cancel; the real
+        outcome arrives on the ``order.<account>`` event stream. Each item also carries
+        ``client_cancel_id`` and ``order_id``. Parsing is tolerant (a missing, ``null`` or
+        unexpected ``result`` / ``results`` gives an empty list) and ``success`` is strict (only a
+        real JSON ``true``).
+
+        Args:
+            orders: Order items, validated as a whole, with the same size limit as the raw
+                form (``Config.max_batch_orders``).
+
+        Returns:
+            ``BatchOrderResponse`` (``batch_request_id``, ``results``).
+
+        Raises:
+            ValidationError: A field is invalid (nothing is sent).
+            TradingWSError: The server answers with an error frame.
+            WebSocketError: Not connected, timed out (never retried) or the connection closed.
+        """
+        response = self._ws.request(
+            "order.batchCancel", _build_batch_cancel(orders, self._config).to_dict()
+        )
+        return BatchOrderResponse.from_dict(_as_dict(response.result))
 
     # -- FCO -----------------------------------------------------
 
@@ -885,13 +1132,15 @@ class TradingWSService:
             process_status: Only this status (``FCOStatus`` or string); one value, not a list.
             symbol: Only this ticker.
             side: Only ``OrderSide.BUY`` / ``OrderSide.SELL``.
-            from_date: Start of the date filter, ``"YYYY/MM/DD HH:MM:SS"`` (a bare date works).
+            from_date: Start of the date filter, a date only: ``"YYYY/MM/DD"``. A value with a
+                time of day raises ``ValidationError`` (no frame is sent).
             to_date: End of the date filter, same format; must not precede ``from_date``.
             page_index: 1-based page number (server default 1).
             page_size: Rows per page (server default 10).
 
         Returns:
-            ``TradingWSResponse``; ``result`` holds the page (``data``, ``pagesCount``...).
+            ``TradingWSResponse``; ``result`` holds the page (``data`` and the paging fields).
+            ``pagesCount`` may be missing: the server's ``fco.list`` handler does not set it.
 
         Raises:
             ValidationError: A filter is invalid (nothing is sent).
@@ -914,23 +1163,36 @@ class TradingWSService:
         )
         return self._ws.request("fco.list", params)
 
-    def fco_order_book(self, fco_id: str) -> TradingWSResponse:
+    def fco_order_book(
+        self, fco_id: str, page_index: int = 1, page_size: int = 10
+    ) -> TradingWSResponse:
         """Execution log of one conditional order (``fco.orderbook``).
 
         Args:
             fco_id: Id of the conditional order, as returned by ``place_fco_*``.
+            page_index: 1-based page number (default 1; ``None`` also means 1).
+            page_size: Rows per page (default 10; ``None`` also means 10). The server sets no
+                upper limit, so the SDK sets none.
 
         Returns:
             ``TradingWSResponse`` (``status``, ``result``, ``rate_limit``) of the first response
-            frame.
+            frame. ``result.pagesCount`` may be missing and, when the server sends it, it is the
+            total divided by the page size rounded down: do not use it for paging.
 
         Raises:
-            ValidationError: A field is invalid (nothing is sent).
+            ValidationError: A field is invalid, including a ``page_index`` / ``page_size`` that
+                is not an integer >= 1 (``bool`` and values above 2**53 - 1 are refused too);
+                nothing is sent.
             TradingWSError: The server answers with an error frame.
             WebSocketError: Not connected, timed out (never retried) or the connection closed.
         """
         require_non_empty(fco_id, "fcoId")
-        return self._ws.request("fco.orderbook", FCOOrderBookRequest(fco_id=fco_id).to_dict())
+        request = FCOOrderBookRequest(
+            fco_id=fco_id,
+            page_index=_page_arg(page_index, "pageIndex", 1),
+            page_size=_page_arg(page_size, "pageSize", 10),
+        )
+        return self._ws.request("fco.orderbook", request.to_dict())
 
     def fco_status_history(self, fco_id: str) -> TradingWSResponse:
         """State transitions of one conditional order (``fco.statusHistory``, ``fco:get``).
@@ -1008,6 +1270,68 @@ class TradingWSService:
             WebSocketError: Not connected.
         """
         self._ws.unsubscribe("TRADING", [_account_topic("portfolio", account_no)])
+
+    def subscribe_order_events_with_ack(
+        self, account_no: str, timeout_ms: float | None = None
+    ) -> SubscribeAckResult:
+        """Subscribe to ``order.<account>`` events and WAIT for the server's ack.
+
+        Same behaviour as :meth:`subscribe_order_events` but for the server's ack and
+        returns it typed. See :meth:`TradingWSClient.subscribe_with_ack` for the ack matching, the
+        timeout (``timeout_ms``, default the client's ``request_timeout_ms``), the
+        one-at-a-time order and the errors. ``partial`` and ``rejected`` come from parsing the
+        ack TEXT (topic names are dropped, never returned or logged); ``message`` is built by
+        the SDK, never the server text (``unparsed`` is ``True`` when text was dropped).
+        :meth:`subscribe_order_events` is unchanged and does not wait.
+
+        Args:
+            account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
+                        ``8``).
+            timeout_ms: Milliseconds to wait for the ack; ``None`` uses the client's default.
+
+        Returns:
+            :class:`~ssi_sdk.models.trading_ws_ack.SubscribeAckResult`.
+
+        Raises:
+            ValidationError: ``account_no`` is empty, ``"*"`` or a list, or ``timeout_ms`` is
+                invalid (nothing is sent).
+            TradingWSError: The ack says ``status: "error"`` (``error_code == "SUBSCRIBE_ERROR"``).
+            WebSocketError: Not connected, no ack in time (not retried) or the connection closed.
+        """
+        return self._ws.subscribe_with_ack(
+            "TRADING", [_account_topic("order", account_no)], timeout_ms
+        )
+
+    def subscribe_portfolio_events_with_ack(
+        self, account_no: str, timeout_ms: float | None = None
+    ) -> SubscribeAckResult:
+        """Subscribe to ``portfolio.<account>`` events and WAIT for the server's ack.
+
+        Same behaviour as :meth:`subscribe_portfolio_events` but for the server's ack and
+        returns it typed. See :meth:`TradingWSClient.subscribe_with_ack` for the ack matching, the
+        timeout (``timeout_ms``, default the client's ``request_timeout_ms``), the
+        one-at-a-time order and the errors. ``partial`` and ``rejected`` come from parsing the
+        ack TEXT (topic names are dropped, never returned or logged); ``message`` is built by
+        the SDK, never the server text (``unparsed`` is ``True`` when text was dropped).
+        :meth:`subscribe_portfolio_events` is unchanged and does not wait.
+
+        Args:
+            account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
+                        ``8``).
+            timeout_ms: Milliseconds to wait for the ack; ``None`` uses the client's default.
+
+        Returns:
+            :class:`~ssi_sdk.models.trading_ws_ack.SubscribeAckResult`.
+
+        Raises:
+            ValidationError: ``account_no`` is empty, ``"*"`` or a list, or ``timeout_ms`` is
+                invalid (nothing is sent).
+            TradingWSError: The ack says ``status: "error"`` (``error_code == "SUBSCRIBE_ERROR"``).
+            WebSocketError: Not connected, no ack in time (not retried) or the connection closed.
+        """
+        return self._ws.subscribe_with_ack(
+            "TRADING", [_account_topic("portfolio", account_no)], timeout_ms
+        )
 
     def unsubscribe_all_events(self) -> None:
         """Drop every trading subscription of this socket (``UNSUBSCRIBE`` with no topics).
@@ -1125,8 +1449,12 @@ class TradingWSService:
         Args:
             account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
                         ``8``).
-            from_date: Start of the range, ``"YYYY/MM/DD"``; optional.
-            to_date: End of the range, ``"YYYY/MM/DD"``; optional, not before ``from_date``.
+            from_date: Start of the range, ``"YYYY/MM/DD"``; REQUIRED (the server rejects a
+                       request without it). The parameter keeps a ``None`` default only so
+                       the signature stays unchanged: a missing, blank or non-string value
+                       raises ``ValidationError`` before anything is sent.
+            to_date: End of the range, ``"YYYY/MM/DD"``; REQUIRED, not before ``from_date``.
+                     Same local check as ``from_date``.
             symbol: Only this ticker.
             order_status: Only this order status (``OrderStatus`` value, e.g. ``"FF"``).
             page_index: 1-based page number (server default applies when omitted).
@@ -1137,18 +1465,18 @@ class TradingWSService:
             frame.
 
         Raises:
-            ValidationError: A field is invalid (nothing is sent).
+            ValidationError: A field is invalid, or ``from_date``/``to_date`` is missing,
+                             blank, not a string, malformed or out of order (nothing is sent).
             TradingWSError: The server answers with an error frame.
             WebSocketError: Not connected, timed out (never retried) or the connection closed.
         """
         require_non_empty(account_no, "accountNo")
-        params: dict[str, Any] = {"accountNo": account_no}
-        if from_date is not None and to_date is not None:
-            require_date_range(from_date, to_date)
         for key, value in (("from", from_date), ("to", to_date)):
-            if value is not None:
-                parse_date_arg(value, key)
-                params[key] = value
+            require_non_empty(value, key)
+            if not isinstance(value, str):
+                raise ValidationError(f"{key} must be a string in YYYY/MM/DD format")
+        require_date_range(from_date, to_date)
+        params: dict[str, Any] = {"accountNo": account_no, "from": from_date, "to": to_date}
         for name, extra in (
             ("symbol", symbol),
             ("orderStatus", getattr(order_status, "value", order_status)),

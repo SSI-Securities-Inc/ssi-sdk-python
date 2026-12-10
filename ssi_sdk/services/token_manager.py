@@ -71,7 +71,9 @@ def _is_smart_otp_pending(error: AuthenticationError | APIError) -> bool:
 
 
 def _is_reauth_error(error: AuthenticationError | APIError) -> bool:
-    """Whether a refresh failure means the refresh token is dead (401101 / 401103).
+    """Whether a refresh failure means the refresh token is dead.
+
+    That is any code in ``REFRESH_REAUTH_CODES``: 401101-401104 and 401106-401108.
 
     The server treats a reused refresh token as a leak and revokes the apiKey's whole
     session, so the only way forward is a new OTP login — never retry.
@@ -240,7 +242,8 @@ class AsyncTokenManager(_TokenState):
         Raises:
             AuthenticationError: If no refresh token is available.
             ReauthenticationRequired: If the refresh token expired or the server rejected it
-                (401101/401103); the stored token is cleared and a new OTP is required.
+                (any code in ``REFRESH_REAUTH_CODES``: 401101-401104, 401106-401108); the
+                stored token is cleared and a new OTP is required.
             APIError: If the request fails or the response is invalid.
         """
         return await self._refresh(force=True)
@@ -450,7 +453,8 @@ class TokenManager(_TokenState):
         Raises:
             AuthenticationError: If no refresh token is available.
             ReauthenticationRequired: If the refresh token expired or the server rejected it
-                (401101/401103); the stored token is cleared and a new OTP is required.
+                (any code in ``REFRESH_REAUTH_CODES``: 401101-401104, 401106-401108); the
+                stored token is cleared and a new OTP is required.
             APIError: If the request fails or the response is invalid.
         """
         return self._refresh(force=True)

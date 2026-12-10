@@ -26,13 +26,24 @@ from ssi_sdk.constant import (
     HEADER_ACCEPT,
     HEADER_AUTHORIZATION,
     HEADER_CONTENT_TYPE,
+    WS_PING_INTERVAL_MS,
+    WS_PING_TIMEOUT_MS,
     WS_ROUTE_ERROR,
     WS_THREAD_JOIN_TIMEOUT_MS,
     WS_THREAD_NAME,
 )
-from ssi_sdk.exceptions import AuthenticationError, WebSocketError
+from ssi_sdk.exceptions import AuthenticationError, ForbiddenError, WebSocketError
+from ssi_sdk.transport.close_info import (
+    CloseInfo,
+    close_args_of_frame,
+    close_info_of,
+    log_close,
+    make_close_info,
+    notify_close,
+)
 from ssi_sdk.transport.dispatch import (
     ack_error_category,
+    ack_partial_rejection,
     decode_message,
     routes_of,
     split_request,
@@ -43,8 +54,9 @@ from ssi_sdk.transport.reconnect import (
     SubscriptionBook,
     backoff_delay,
     classify_rejection,
+    next_refresh_wait,
     rate_limit_wait,
-    seconds_until_refresh,
+    refresh_gap_wait,
 )
 from ssi_sdk.utils.redact import mask_bearer, safe_url
 
@@ -81,7 +93,11 @@ def _log_handler_error(route: str, error: Exception) -> None:
 
 def _log_ack_error(message: dict[str, Any]) -> None:
     """Warn when the server refuses a subscribe/unsubscribe (e.g. ``order.*`` on an account the
-    token does not own), so the refusal is not silent. Only the category is logged."""
+    token does not own), so the refusal is not silent. Only the category is logged.
+
+    An ack with status ``ok`` that still refused part of the request (invalid, denied or over the
+    subscription limit) gets one warning with the categories and counts only. No topic names and
+    no server text are logged: ``order``/``portfolio`` topics can carry an account number."""
     category = ack_error_category(message)
     if category is not None:
         logger.warning(
@@ -89,6 +105,15 @@ def _log_ack_error(message: dict[str, Any]) -> None:
             message.get("method") or "?",
             message.get("channel") or "?",
             category,
+        )
+        return
+    summary = ack_partial_rejection(message)
+    if summary is not None:
+        logger.warning(
+            "Server partly refused a %s request on %s: %s",
+            message.get("method") or "?",
+            message.get("channel") or "?",
+            summary,
         )
 
 
@@ -98,9 +123,21 @@ def _require_wss(url: str) -> None:
         raise WebSocketError(f"streaming_url must use wss://, got {safe_url(url)!r}")
 
 
+def _rejection_status(rejection: dict[str, Any] | None) -> int:
+    """401, or 403 when the server's post-upgrade refusal frame says ``code: 403``."""
+    try:
+        return 403 if int((rejection or {}).get("code") or 0) == 403 else 401
+    except (TypeError, ValueError):
+        return 401
+
+
 def _auth_error(status: int) -> AuthenticationError:
-    """Error for credentials the server keeps rejecting even after a token refresh."""
-    return AuthenticationError(
+    """Error for credentials the server keeps rejecting even after a token refresh.
+
+    A 403 (missing scope) is a ``ForbiddenError``, a subclass of ``AuthenticationError``.
+    """
+    cls = ForbiddenError if status == 403 else AuthenticationError
+    return cls(
         f"WebSocket authentication failed after refreshing the token ({status})",
         code=str(status),
         status_code=status,
@@ -144,7 +181,8 @@ class AsyncWebSocketClient:
             connect_fn: Coroutine factory used to open a socket (tests inject a fake).
             sleep_fn: Awaitable sleep (tests inject a fake clock).
             random_fn: Uniform random in [0, 1) used for jitter.
-            clock: Wall clock in epoch seconds.
+            clock: Wall clock in epoch seconds. When given it also times the shortest gap
+                between two proactive token refreshes (``time.monotonic`` otherwise).
         """
         self._config = config
         self._connection: ClientConnection | None = None
@@ -158,13 +196,18 @@ class AsyncWebSocketClient:
         self._sleep = sleep_fn or asyncio.sleep
         self._random = random_fn or random.random
         self._clock = clock or time.time
+        # Monotonic time of the last proactive token refresh (None: none since connect()).
+        self._monotonic = clock or time.monotonic
+        self._last_proactive_refresh: float | None = None
         self._closing = False
         self._subscriptions = SubscriptionBook()
         self._rejection: dict[str, Any] | None = None
         self._rejected = asyncio.Event()
         self._last_error: Exception | None = None
         self._reconnect_count = 0
+        self._last_close_info: CloseInfo | None = None
         self.on_state: Callable[[ConnectionEvent], Any] | None = None
+        self.on_close: Callable[[CloseInfo], Any] | None = None
         self._headers: dict = {
             HEADER_CONTENT_TYPE: CONTENT_TYPE_JSON,
             HEADER_ACCEPT: CONTENT_TYPE_JSON,
@@ -188,6 +231,15 @@ class AsyncWebSocketClient:
         """How many times the socket was re-opened after the first connect."""
         return self._reconnect_count
 
+    @property
+    def last_close_info(self) -> CloseInfo | None:
+        """Close code + reason of the last close the server (or the network) caused.
+
+        ``None`` before the first one; cleared by ``connect()``, kept across auto-reconnects.
+        A close you start yourself (``disconnect()``, token refresh) is not recorded.
+        """
+        return self._last_close_info
+
     def _emit(self, state: str, error: Exception | None = None) -> None:
         """Tell ``on_state`` (if set) about a connection change; its errors never propagate."""
         handler = self.on_state
@@ -199,6 +251,12 @@ class AsyncWebSocketClient:
                 asyncio.ensure_future(result)
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception("Error in the on_state handler")
+
+    def _note_close(self, info: CloseInfo) -> None:
+        """Record a server-side close, log it and call ``on_close`` once (never raises)."""
+        self._last_close_info = info
+        log_close(logger, "WebSocket", info)
+        notify_close(self.on_close, info, logger, schedule=True)
 
     async def connect(self) -> None:
         """Open the WebSocket and keep it open.
@@ -217,6 +275,8 @@ class AsyncWebSocketClient:
         _require_wss(self._config.streaming_url)
         self._closing = False
         self._last_error = None
+        self._last_close_info = None
+        self._last_proactive_refresh = None  # the first proactive refresh is never held
         ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._supervisor = asyncio.create_task(self._supervise(ready))
         try:
@@ -342,11 +402,9 @@ class AsyncWebSocketClient:
         listen = asyncio.create_task(self._listen(connection))
         rejected = asyncio.create_task(self._rejected.wait())
         waiting: dict[asyncio.Task, str] = {listen: "closed", rejected: "rejected"}
-        delay = seconds_until_refresh(
-            self._expiry_provider() if self._expiry_provider else 0, self._clock()
-        )
-        if delay is not None:
-            waiting[asyncio.create_task(self._sleep(delay))] = "refresh"
+        plan = self._refresh_plan()
+        if plan is not None:
+            waiting[asyncio.create_task(self._wait_for_refresh(plan))] = "refresh"
         try:
             done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
             reason = next(waiting[task] for task in waiting if task in done)
@@ -356,6 +414,39 @@ class AsyncWebSocketClient:
             for task in waiting:
                 task.cancel()
             await asyncio.gather(*waiting, return_exceptions=True)
+
+    def _refresh_plan(self) -> tuple[float, bool] | None:
+        """``next_refresh_wait`` for the current expiry and clock (None: no proactive refresh)."""
+        return next_refresh_wait(
+            self._expiry_provider() if self._expiry_provider else 0, self._clock()
+        )
+
+    async def _wait_for_refresh(self, plan: tuple[float, bool]) -> None:
+        """Return when the socket should be cycled for a fresh token.
+
+        Each sleep is at most ``WS_TOKEN_REFRESH_MAX_WAIT_MS`` (24 h). When the refresh is
+        further away it sleeps 24 h, then reads the expiry and the clock again and computes the
+        rest (no reconnect, no new token). If the expiry has become unknown by then it waits
+        until the socket ends (no proactive refresh, as for an unknown expiry at connect). A
+        refresh up to 24 h away is one sleep, exactly as before. When the previous proactive
+        refresh was less than ``WS_TOKEN_REFRESH_MIN_INTERVAL_MS`` ago, a due refresh waits
+        for the rest of that interval first (``refresh_gap_wait``), so an expiry that stays
+        past after a refresh cannot make a tight refresh + reconnect loop.
+        """
+        seconds, due = plan
+        while True:
+            await self._sleep(seconds)
+            if due:
+                break
+            again = self._refresh_plan()
+            if again is None:
+                await asyncio.get_running_loop().create_future()  # until cancelled by _serve
+                return
+            seconds, due = again
+        gap = refresh_gap_wait(self._last_proactive_refresh, self._monotonic())
+        if gap > 0:
+            logger.debug("Proactive token refresh held %.1fs (minimum interval)", gap)
+            await self._sleep(gap)  # cancelled with the socket (disconnect() included)
 
     def _fail(self, error: Exception, ready: asyncio.Future[None] | None) -> None:
         """Record a fatal error and, if the first connect is still pending, raise it there."""
@@ -371,6 +462,7 @@ class AsyncWebSocketClient:
         attempt = 0
         auth_retried = False
         force_refresh = False
+        proactive = False  # the next connect is a proactive token refresh
         try:
             while not self._closing:
                 try:
@@ -407,6 +499,10 @@ class AsyncWebSocketClient:
                     )
                     await self._sleep(wait)
                     continue
+                finally:
+                    if proactive:  # the new token was asked for: the gap counts from here
+                        self._last_proactive_refresh = self._monotonic()
+                        proactive = False
 
                 opened_at = self._clock()
                 force_refresh = False
@@ -424,21 +520,27 @@ class AsyncWebSocketClient:
                     self._emit("reconnected")
 
                 reason = await self._serve(connection)
+                # Only a close the server (or the network) caused counts: a socket we cycle for
+                # the token or drop after a refusal frame ("refresh"/"rejected") does not.
+                info = close_info_of(connection) if reason == "closed" else None
                 await self._close_connection()
                 if self._closing:
-                    return
+                    return  # disconnect() won: a late close frame (echo) must not reach on_close
+                if info is not None:
+                    self._note_close(info)
                 self._emit("disconnected")
                 stable = self._clock() - opened_at > _STABLE_SECONDS
                 attempt = 0 if stable else attempt + 1
 
                 if reason == "refresh":
                     force_refresh = True  # the old token is about to expire: get a new one
+                    proactive = True
                     continue
                 if reason == "rejected":
                     kind, retry_after = classify_rejection(self._rejection or {})
                     if kind is RejectionKind.AUTH:
                         if auth_retried:
-                            self._fail(_auth_error(401), None)
+                            self._fail(_auth_error(_rejection_status(self._rejection)), None)
                             return
                         auth_retried, force_refresh = True, True
                         continue
@@ -479,7 +581,7 @@ class AsyncWebSocketClient:
                     self._rejected.set()
                 await self._dispatch(message)
         except websockets.exceptions.ConnectionClosed:
-            logger.info("WebSocket connection closed")
+            logger.debug("WebSocket connection closed")  # code + reason: see _note_close
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception("WebSocket listen error")
 
@@ -563,7 +665,8 @@ class WebSocketClient:
                 ``config.auto_reconnect``.
             app_factory: Builds the socket app (``WebSocketApp`` by default; tests inject one).
             random_fn: Uniform random in [0, 1) used for jitter.
-            clock: Wall clock in epoch seconds.
+            clock: Wall clock in epoch seconds. When given it also times the shortest gap
+                between two proactive token refreshes (``time.monotonic`` otherwise).
         """
         self._config = config
         self._handlers: dict[str, list[MessageHandler]] = {}
@@ -574,6 +677,9 @@ class WebSocketClient:
         self._app_factory = app_factory or ws_sync.WebSocketApp
         self._random = random_fn or random.random
         self._clock = clock or time.time
+        # Monotonic time of the last proactive token refresh (None: none since connect()).
+        self._monotonic = clock or time.monotonic
+        self._last_proactive_refresh: float | None = None
         self._ws: Any = None
         self._supervisor: threading.Thread | None = None
         self._closing = threading.Event()
@@ -589,7 +695,10 @@ class WebSocketClient:
         self._first_connect = True
         self._last_error: Exception | None = None
         self._reconnect_count = 0
+        self._last_close_info: CloseInfo | None = None
+        self._close_args: tuple[Any, Any] | None = None  # what the socket's on_close reported
         self.on_state: Callable[[ConnectionEvent], Any] | None = None
+        self.on_close: Callable[[CloseInfo], Any] | None = None
         self._headers: dict = {
             HEADER_CONTENT_TYPE: CONTENT_TYPE_JSON,
             HEADER_ACCEPT: CONTENT_TYPE_JSON,
@@ -613,6 +722,16 @@ class WebSocketClient:
         """How many times the socket was re-opened after the first connect."""
         return self._reconnect_count
 
+    @property
+    def last_close_info(self) -> CloseInfo | None:
+        """Close code + reason of the last close the server (or the network) caused.
+
+        ``None`` before the first one; cleared by ``connect()``, kept across auto-reconnects.
+        A close you start yourself (``disconnect()``, token refresh) is not recorded. Safe to
+        read from any thread: the value is immutable and replaced in one assignment.
+        """
+        return self._last_close_info
+
     def _emit(self, state: str, error: Exception | None = None) -> None:
         """Tell ``on_state`` (if set) about a connection change; its errors never propagate.
 
@@ -625,6 +744,23 @@ class WebSocketClient:
             handler(ConnectionEvent(state, self._reconnect_count, error))
         except Exception:  # pylint: disable=broad-exception-caught
             logger.exception("Error in the on_state handler")
+
+    def _note_close(self) -> None:
+        """After a socket that was open ended: if the server (or the network) ended it, record
+        the close, log it and call ``on_close`` once; never raises, no lock held.
+
+        ``websocket-client`` also runs its ``on_close`` when *we* close (``disconnect()``, the
+        token cycle, our reply to a refusal frame), so the decision is made here, from our own
+        flags, just before the call. A late close frame after ``disconnect()`` is ignored.
+        """
+        args, self._close_args = self._close_args, None
+        if self._closing.is_set() or self._cycle or self._rejection is not None:
+            return
+        code, reason = args if args is not None else (None, None)  # None: no close frame seen
+        info = make_close_info(code, reason)
+        self._last_close_info = info
+        log_close(logger, "WebSocket", info)
+        notify_close(self.on_close, info, logger)
 
     def connect(self) -> None:
         """Open the WebSocket and keep it open.
@@ -645,6 +781,8 @@ class WebSocketClient:
         self._ready.clear()
         self._ready_error = None
         self._last_error = None
+        self._last_close_info = None
+        self._last_proactive_refresh = None  # the first proactive refresh is never held
         self._supervisor = threading.Thread(
             target=self._supervise, daemon=True, name=WS_THREAD_NAME
         )
@@ -750,8 +888,16 @@ class WebSocketClient:
             self._ready.set()
 
     def _run_forever_kwargs(self) -> dict[str, Any]:
-        """Keyword arguments for ``run_forever`` (proxy settings)."""
-        kwargs: dict[str, Any] = {}
+        """Keyword arguments for ``run_forever``: ping settings and proxy settings.
+
+        ``websocket-client`` does not ping unless asked (``ping_interval=0``). A missed pong makes
+        it end ``run_forever`` (``WebSocketTimeoutException`` -> ``on_error``/``on_close``), and
+        the supervisor then reconnects like for any other closed socket.
+        """
+        kwargs: dict[str, Any] = {
+            "ping_interval": WS_PING_INTERVAL_MS / 1000,
+            "ping_timeout": WS_PING_TIMEOUT_MS / 1000,
+        }
         if self._config.proxy:
             parsed = urlparse(self._config.proxy)
             kwargs["http_proxy_host"] = parsed.hostname
@@ -768,6 +914,7 @@ class WebSocketClient:
         attempt = 0
         auth_retried = False
         force_refresh = False
+        proactive = False  # the next token is a proactive refresh
         while not self._closing.is_set():
             # 1. a fresh token, obtained on this background thread
             try:
@@ -784,6 +931,10 @@ class WebSocketClient:
                 token_error: Exception | None = exc
             else:
                 token_error = None
+            finally:
+                if proactive:  # the new token was asked for: the gap counts from here
+                    self._last_proactive_refresh = self._monotonic()
+                    proactive = False
             if self._closing.is_set():  # disconnect() while the token was being fetched
                 return
 
@@ -793,6 +944,7 @@ class WebSocketClient:
             self._rejection = None
             self._cycle = False
             self._open_seen = False
+            self._close_args = None
             self._opened.clear()
             if token_error is None:
                 self._serve_once(token, first)
@@ -836,17 +988,19 @@ class WebSocketClient:
                 continue
 
             first = False
+            self._note_close()
             self._emit("disconnected")
             stable = self._clock() - opened_at > _STABLE_SECONDS
             attempt = 0 if stable else attempt + 1
             if self._cycle:
                 force_refresh = True  # the old token is about to expire: get a new one
+                proactive = True
                 continue
             if self._rejection is not None:
                 kind, retry_after = classify_rejection(self._rejection)
                 if kind is RejectionKind.AUTH:
                     if auth_retried:
-                        self._fail(_auth_error(401), False)
+                        self._fail(_auth_error(_rejection_status(self._rejection)), False)
                         return
                     auth_retried, force_refresh = True, True
                     continue
@@ -879,33 +1033,69 @@ class WebSocketClient:
             on_close=self._on_close,
             on_open=self._on_open,
         )
-        timer = self._schedule_cycle()
+        stop = self._schedule_cycle()
         try:
             self._ws.run_forever(**self._run_forever_kwargs())
         except Exception:  # pylint: disable=broad-exception-caught
             logger.debug("WebSocket run_forever ended with an error", exc_info=True)
         finally:
-            if timer is not None:
-                timer.cancel()
+            if stop is not None:
+                stop.set()
 
-    def _schedule_cycle(self) -> threading.Timer | None:
-        """Plan the proactive reconnect that replaces the token before it expires."""
-        delay = seconds_until_refresh(
+    def _refresh_plan(self) -> tuple[float, bool] | None:
+        """``next_refresh_wait`` for the current expiry and clock (None: no proactive refresh)."""
+        return next_refresh_wait(
             self._expiry_provider() if self._expiry_provider else 0, self._clock()
         )
-        if delay is None:
-            return None
 
-        def _cycle() -> None:
+    def _refresh_wait(self, stop: threading.Event, seconds: float) -> bool:
+        """One wait of the refresh timer; True when ``stop`` was set (tests replace this)."""
+        return stop.wait(seconds)
+
+    def _schedule_cycle(self) -> threading.Event | None:
+        """Plan the proactive reconnect that replaces the token before it expires.
+
+        A daemon thread waits, at most ``WS_TOKEN_REFRESH_MAX_WAIT_MS`` (24 h) at a time, then
+        closes the socket so the supervisor reconnects with a fresh token. When the refresh is
+        further away it waits 24 h, then reads the expiry and the clock again and computes the
+        rest (no reconnect, no new token); if the expiry has become unknown it stops (no
+        proactive refresh for this socket). Every wait stays below ``threading.TIMEOUT_MAX``.
+        A due refresh less than ``WS_TOKEN_REFRESH_MIN_INTERVAL_MS`` after the previous
+        proactive one first waits for the rest of that interval (``refresh_gap_wait``); the
+        socket ending (``disconnect()`` included) stops that wait too.
+
+        Returns:
+            The event that stops the thread (set it when the socket ends), or None when no
+            expiry is known.
+        """
+        plan = self._refresh_plan()
+        if plan is None:
+            return None
+        stop = threading.Event()
+
+        def _run() -> None:
+            seconds, due = plan
+            while True:
+                if self._refresh_wait(stop, seconds) or stop.is_set():
+                    return  # the socket ended first
+                if due:
+                    break
+                again = self._refresh_plan()
+                if again is None:
+                    return
+                seconds, due = again
+            gap = refresh_gap_wait(self._last_proactive_refresh, self._monotonic())
+            if gap > 0:
+                logger.debug("Proactive token refresh held %.1fs (minimum interval)", gap)
+                if self._refresh_wait(stop, gap) or stop.is_set():
+                    return  # the socket ended (or disconnect()) while holding
             self._cycle = True
             app = self._ws
             if app is not None:
                 app.close()
 
-        timer = threading.Timer(delay, _cycle)
-        timer.daemon = True
-        timer.start()
-        return timer
+        threading.Thread(target=_run, name="ssi-ws-token-refresh", daemon=True).start()
+        return stop
 
     # ── callbacks (run on the socket's thread) ───────────────
 
@@ -954,16 +1144,25 @@ class WebSocketClient:
 
     def _on_error(self, _ws: Any, error: Exception) -> None:
         """Remember a handshake failure so the supervisor can react to its HTTP status."""
+        close = close_args_of_frame(error)
+        if close is not None:
+            # websocket-client 1.8+ hands the peer's close frame to on_error (and then calls
+            # on_close with None, None): this is where its code and reason are still visible.
+            self._close_args = close
+            return
         status = _handshake_status(error)
         if status is not None and not self._opened.is_set():
             self._handshake_status = status
             return
         logger.error("WebSocket error: %s", type(error).__name__)
 
-    def _on_close(self, _ws: Any, close_status_code: int | None, _close_msg: str | None) -> None:
-        """Log the close; the supervisor decides whether to reconnect."""
+    def _on_close(self, _ws: Any, close_status_code: int | None, close_msg: str | None) -> None:
+        """Keep the close frame's code and reason; the supervisor decides what happens next
+        (:meth:`_note_close`). This also runs when we close the socket ourselves."""
         self._opened.clear()
-        logger.info("WebSocket connection closed (code=%s)", close_status_code)
+        if close_status_code is not None or self._close_args is None:
+            self._close_args = (close_status_code, close_msg)  # else keep the frame from on_error
+        logger.debug("WebSocket connection closed (code=%s)", close_status_code)
 
     def wait(self, timeout_ms: float | None = None) -> None:
         """Block until the supervisor ends (disconnect or unrecoverable error) or timeout.

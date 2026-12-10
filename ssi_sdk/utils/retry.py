@@ -98,7 +98,7 @@ async def retry_async(
         except httpx.TimeoutException:
             if attempt >= max_retries:
                 raise
-            await asyncio.sleep(delay_ms / 1000 * (2**attempt))
+            await asyncio.sleep(delay_ms / 1000 * (2 ** min(attempt, 30)))
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -121,5 +121,5 @@ def retry_sync(
         except httpx.TimeoutException:
             if attempt >= max_retries:
                 raise
-            time.sleep(delay_ms / 1000 * (2**attempt))
+            time.sleep(delay_ms / 1000 * (2 ** min(attempt, 30)))
     raise AssertionError("unreachable")  # pragma: no cover

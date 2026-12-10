@@ -33,6 +33,17 @@ class AuthenticationError(SSIError):
     """Raised when authentication fails (invalid credentials, expired token, etc.)."""
 
 
+class ForbiddenError(AuthenticationError):
+    """HTTP 403: the token is valid but lacks the scope the endpoint needs (code 403100).
+
+    It is an ``AuthenticationError`` too, so an existing ``except AuthenticationError`` still
+    catches it; catch ``ForbiddenError`` first to tell it apart from a 401 (bad or expired
+    token). The message is the server's text, unchanged. A 403 from REST or from the
+    streaming WebSocket (a ``{"code": 403}`` frame) raises this; the Trading WebSocket keeps
+    reporting it as ``TradingWSError``.
+    """
+
+
 class APIError(SSIError):
     """Raised when the SSI API returns an error response.
 

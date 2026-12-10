@@ -61,14 +61,18 @@ config = Config(
 | `trading_api_domain` | `str` | `"https://api.ssi.com.vn"` | URL của **REST API giao dịch** (đặt lệnh, FCO, tài khoản, danh mục: `/api/v3/trading/*`, `/api/v3/account/*`), cùng kiểu với `api_url`. Giữ mặc định thì **theo `api_url`** (đổi `api_url` sang môi trường khác là trading đi theo); đặt host khác để tách riêng. Auth và dữ liệu thị trường luôn dùng `api_url`. Chấp nhận cả `host`/`host:port` (tự thêm `https://`). Token và rate limit dùng chung. URL thực tế: `Config.trading_api_url` |
 | `trading_ws_domain` | `str` | `"wss://api.ssi.com.vn/ws/v3/trading"` | URL WebSocket đặt lệnh, cùng kiểu với `streaming_url`. Đổi khi server đổi tên miền; chấp nhận cả `host`/`host:port` (tự thêm `wss://` và `/ws/v3/trading`). URL thực tế: `Config.trading_ws_url`. Mọi cấu hình khác dùng chung `Config` |
 | `timeout_ms` | `int` | `60000` | Timeout request (mili-giây) |
-| `max_retries` | `int` | `5` | Số lần retry tối đa |
+| `max_retries` | `int` | `5` | Số lần retry tối đa khi timeout (với request `GET` còn bị kẹp bởi `max_get_retries`) |
 | `retry_delay_ms` | `int` | `2000` | Delay cơ sở giữa các lần retry (exponential backoff, mili-giây) |
 | `rate_limit_per_second` | `int` | `10` | Giới hạn request/giây (0 = không giới hạn) |
-| `log_level` | `str` | `"INFO"` | Mức log: DEBUG, INFO, WARNING, ERROR, CRITICAL |
+| `log_level` | `str` | `"INFO"` | Mức log: DEBUG, INFO, WARNING, ERROR, CRITICAL. `"DEBUG"` in thêm 1 dòng request và 1 dòng response cho mỗi lần gọi REST, đã che bí mật (xem mục 8, Debug logging); không bật trên production |
 | `user_agent` | `str \| None` | `None` | User-Agent cho HTTP và payload lệnh (mặc định giữ nguyên như trước) |
 | `auto_reconnect` | `bool` | `True` | Tự mở lại socket streaming khi bị rớt (xem mục 6) |
 | `otp_poll_interval_ms` | `int` | `5000` | Khoảng cách giữa các lần poll Smart OTP (mili-giây) |
 | `otp_poll_max_wait_ms` | `int` | `60000` | Tổng thời gian tối đa chờ approve Smart OTP (mili-giây) |
+| `max_get_retries` | `int` | `3` | Số lần retry tối đa cho request `GET` (HTTP 502/503/504, lỗi kết nối, timeout), từ 0 đến 10; **mặc định bật** từ 3.4.2. `0` tắt hẳn retry của `GET` (kể cả timeout); `None` = không đặt (dùng 3). Sai kiểu (kể cả `bool`/`float`/`str`), âm hoặc > 10 → `ValidationError` khi dựng/gán `Config`. Xem mục 8 |
+| `accept_language` | `str \| None` | `None` | Gửi header `Accept-Language` cho REST (một language tag như `vi`, `en`, `en-US`: chữ, số, `-`, tối đa 35 ký tự). `None`/`""` = không gửi; giá trị khác hợp lệ → `ValidationError`. Server dò `vi`, còn lại trả tiếng Anh; lỗi 403/429 luôn bằng tiếng Anh. Không gửi cho WebSocket |
+| `max_batch_orders` | `int` | `20` | Số lệnh tối đa mỗi batch mà SDK kiểm tra. 20 là mặc định của SDK, server tự đặt giới hạn theo môi trường (xem mục 5.3b) |
+| `download_hosts` | `tuple[str, ...]` (nhận `list` hoặc `tuple`) | `()` | Host khác host của `api_url` mà link tải file OHLC (`download_ohlc_*`, mục 3.1b) được phép trỏ tới. Chỉ cần khi máy chủ tải file khác host API. Mặc định rỗng: chỉ host của `api_url`. Mỗi mục là `host` hoặc `host:port` (ASCII, không scheme/path/user info, tối đa 16 mục); IP literal chỉ được nhận khi có trong danh sách. Access token được gửi tới các host này, nên chỉ liệt kê host tin cậy. Sai định dạng → `ValidationError` khi dựng/gán `Config` |
 
 > `api_url`, `streaming_url`, `trading_api_domain` và `trading_ws_domain`: không truyền, `None` hoặc `""` đều lấy giá trị mặc định trong `ssi_sdk/constant.py`.
 
@@ -382,6 +386,10 @@ Truy cập qua `data.market_data` (client `Data` / `AsyncData`).
 | | `get_master_data_historical(from_date, to_date)` | Giá trần/sàn/tham chiếu tất cả mã trong khoảng ngày |
 | **Corporate Actions** | `get_corporate_actions(symbol=None, language="vn")` | Sự kiện quyền (cổ tức, thưởng, phát hành...) hôm nay |
 | | `get_corporate_actions_historical(from_date, to_date, symbol=None, language="vn")` | Sự kiện quyền trong khoảng ngày (tối đa 5 ngày) |
+| **Tải file OHLC** | `download_ohlc_by_date(symbol, timeframe, date, dest_dir, *, overwrite=False, limits=None)` | Tải file Parquet phủ một ngày (1m/15m), mục 3.1b |
+| | `download_ohlc_by_range(symbol, timeframe, from_date, to_date, dest_dir, *, overwrite=False, limits=None)` | Tải file Parquet phủ một khoảng ngày (1m/15m) |
+| | `download_ohlc_by_year(symbol, timeframe, year, dest_dir, *, overwrite=False, limits=None)` | Tải file Parquet phủ một năm (1m/15m) |
+| | `download_ohlc_daily_history(symbol, dest_dir, *, overwrite=False, limits=None)` | Tải toàn bộ lịch sử nến ngày (1d) |
 
 ### 3.1. Dữ liệu OHLC (nến)
 
@@ -449,11 +457,11 @@ for bar in data.market_data.iter_ohlc("SSI", Timeframe.MINUTE_5, "2026/03/27", "
 
 Mỗi lần gọi chỉ nhận **một mã** (chữ+số), timeframe hợp lệ: `1d, 1m, 3m, 5m, 15m, 1h`;
 `from <= to`, định dạng `YYYY/MM/DD` hoặc `YYYY/MM/DD HH:MM:SS`. Endpoint trả `{"code": 204}`
-khi rỗng — SDK trả danh sách rỗng. `securitiesSummary`/`masterdata` tự lặp theo `pagesCount`.
+khi rỗng — SDK trả danh sách rỗng. `securitiesSummary`/`masterdata` tự lặp theo `pagesCount`. HTTP 204 không body (SDK nhận `{}`) cũng là danh sách rỗng. Body có `code` khác 200/204 thì ném `APIError` kể cả khi có `data` (fail-closed, từ 3.4.2).
 
 > **Lưu ý theo hành vi server:** nến phút/giờ mà `to_date` ở tương lai sẽ được SDK cắt về cuối ngày hôm nay (server trả
 > rỗng nếu `to` sau hôm nay); `page`/`size` phải >= 1; dữ liệu "hôm nay" của `securities_summary`/`master_data` có thể bị
-> cache phía server tới 1 giờ; subscribe nhiều mã được SDK tự chia thành nhiều frame < 4096 byte.
+> cache phía server tới 1 giờ; subscribe nhiều mã được SDK tự chia thành nhiều frame < 4000 byte (biện pháp phòng thủ của SDK).
 
 **Tham số historical:**
 
@@ -464,6 +472,137 @@ khi rỗng — SDK trả danh sách rỗng. `securitiesSummary`/`masterdata` t�
 | `to_date` | `str` | *(bắt buộc)* | Ngày kết thúc |
 | `page` | `int` | `1` | Trang |
 | `size` | `int` | `1000` | Số bản ghi/trang |
+
+### 3.1b. Tải file OHLC (Parquet)
+
+Bốn method này tải **file Parquet** nến lịch sử về đĩa (khác `get_ohlc_*`, trả `list[OHLCData]` trong bộ nhớ). Có ở `MarketDataService` (sync) và `AsyncMarketDataService` (async, gọi bằng `await`), cùng tên và tham số. SDK tự xin link tải rồi tải file; bạn chỉ nhận đường dẫn file đã ghi.
+
+| Method | Dùng cho |
+|--------|----------|
+| `download_ohlc_by_date(symbol, timeframe, date, dest_dir, *, overwrite=False, limits=None)` | file phủ một ngày (1m hoặc 15m) |
+| `download_ohlc_by_range(symbol, timeframe, from_date, to_date, dest_dir, *, overwrite=False, limits=None)` | các file phủ một khoảng ngày (1m hoặc 15m) |
+| `download_ohlc_by_year(symbol, timeframe, year, dest_dir, *, overwrite=False, limits=None)` | các file phủ một năm (1m hoặc 15m) |
+| `download_ohlc_daily_history(symbol, dest_dir, *, overwrite=False, limits=None)` | toàn bộ lịch sử nến ngày (1d), một file `<SYMBOL>.parquet` |
+
+| Tham số | Mô tả |
+|---------|-------|
+| `symbol` | 1-12 ký tự chữ/số ASCII (SDK gửi chữ hoa), ví dụ `"VNM"` |
+| `timeframe` | Chỉ `Timeframe.MINUTE_1` hoặc `Timeframe.MINUTE_15`. `1d` bị từ chối: dùng `download_ohlc_daily_history` (method này không có tham số `timeframe`) |
+| `date`, `from_date`, `to_date` | Đúng dạng `YYYY/MM/DD`; `date`/`to_date` không sau hôm nay theo giờ VN (UTC+7); `from_date <= to_date`. Ngày tương lai bị từ chối |
+| `year` | Số nguyên 1-9999, không sau năm hiện tại (UTC+7); không nhận `bool`/`str`. Năm hiện tại được cắt tại hôm nay |
+| `dest_dir` | Thư mục ghi (chuỗi hoặc `os.PathLike`), tự tạo nếu chưa có. Rỗng hoặc chỉ khoảng trắng bị từ chối |
+| `overwrite` | Keyword-only, mặc định `False`: file đã có trên đĩa thì giữ nguyên và không tải. `True`: tải lại và thay |
+| `limits` | Keyword-only, `DownloadLimits \| None`, mặc định `None` = dùng `market_data.download_limits` (xem bên dưới) |
+
+**Trả về:** `list[OHLCFile]`, kỳ cũ nhất trước; danh sách rỗng khi không có dữ liệu. Mỗi `OHLCFile` có 7 trường: `path` (đường dẫn tuyệt đối trong `dest_dir`), `symbol`, `timeframe`, `period_start`, `period_end` (kiểu `date`; `None` với lịch sử ngày), `size_bytes`, `already_existed`. Không chứa link tải hay token.
+
+```python
+from ssi_sdk import Auth, Data
+from ssi_sdk.enums import Timeframe
+
+with Auth(config) as auth:
+    auth.authenticate()                       # không cần OTP cho dữ liệu thị trường
+    with Data(auth) as data:
+        md = data.market_data
+
+        # Một ngày, nến 1 phút
+        files = md.download_ohlc_by_date("VNM", Timeframe.MINUTE_1, "2026/12/01", "./ohlc")
+
+        # Một khoảng ngày, nến 15 phút
+        files = md.download_ohlc_by_range(
+            "VNM", Timeframe.MINUTE_15, "2026/10/05", "2026/11/20", "./ohlc"
+        )
+
+        # Cả một năm, tải lại file đã có
+        files = md.download_ohlc_by_year("VNM", Timeframe.MINUTE_15, 2025, "./ohlc", overwrite=True)
+
+        # Toàn bộ lịch sử nến ngày
+        files = md.download_ohlc_daily_history("VNM", "./ohlc")
+
+        for f in files:
+            print(f.path, f.period_start, f.period_end, f.size_bytes, f.already_existed)
+```
+
+Bản async giống hệt, chỉ thêm `await` và bọc trong một hàm `async` (`config` tạo như ở trên):
+
+```python
+import asyncio
+from ssi_sdk import AsyncAuth, AsyncData
+from ssi_sdk.enums import Timeframe
+
+async def main():
+    async with AsyncAuth(config) as auth:
+        await auth.authenticate()
+        async with AsyncData(auth) as data:
+            files = await data.market_data.download_ohlc_by_date(
+                "VNM", Timeframe.MINUTE_1, "2026/12/01", "./ohlc"
+            )
+
+asyncio.run(main())
+```
+
+**Cần biết về kết quả:**
+- SDK trả file **nguyên** như server cung cấp: file 1m theo tuần, file 15m theo tháng, 1d là toàn lịch sử. File có thể chứa dữ liệu **ngoài** khoảng bạn yêu cầu (`period_start`/`period_end` cho biết file phủ ngày nào); bạn tự lọc. SDK không đọc Parquet.
+- Không có dữ liệu thì trả danh sách rỗng. Một tuần nằm giữa hai đoạn của khoảng 1m chỉ được tải một lần.
+- Mặc định (`overwrite=False`) file có sẵn được giữ nguyên, kể cả file của tuần/tháng hiện tại, nên bản cũ đó có thể thiếu dữ liệu mới. Muốn làm mới thì truyền `overwrite=True`.
+- Các file được tải **lần lượt**, từng file một. Lỗi giữa chừng dừng ngay và ném lỗi, **không** trả kết quả một phần; các file đã xong vẫn nằm trên đĩa, chạy lại với `overwrite=False` sẽ bỏ qua chúng và tiếp tục.
+- File được ghi vào file tạm `.part` trong `dest_dir` rồi đổi tên. Nếu tiến trình bị kill, file `.part` có thể còn lại: tự xoá.
+- File được ghi với quyền `0600` (chỉ chủ sở hữu; có hiệu lực trên Unix).
+
+**Giới hạn mỗi lần gọi** (`DownloadLimits`, `from ssi_sdk.models import DownloadLimits`):
+
+| Trường | Mặc định | Ý nghĩa |
+|--------|----------|---------|
+| `max_file_bytes` | 2 GiB | File lớn hơn bị huỷ (`APIError`) |
+| `max_requests` | 60 | Khoảng 1m cần nhiều request xin danh sách hơn số này bị từ chối trước khi gửi (khoảng 10 năm) |
+| `file_deadline_s` | 1800 (30 phút) | Hạn chót cho **cả file**, mọi lần thử và lần chờ tính chung. Hết hạn là lỗi cuối: `APIError`, không thử lại, không xin link mới |
+
+`max_attempts` và `chunk_size` có trong dataclass nhưng là nội bộ, có thể đổi hoặc bỏ, đừng dùng. Đổi cho một lần gọi: `limits=DownloadLimits(max_requests=30, file_deadline_s=600)`; đổi mặc định của service: `data.market_data.download_limits = DownloadLimits(...)`. Giá trị phải là số dương, sai thì `ValidationError`.
+
+**Cấu hình `download_hosts`:** mặc định SDK chỉ chấp nhận link tải trên host của `api_url`. Nếu máy chủ tải file nằm ở host khác, liệt kê host đó trong `Config.download_hosts` (xem mục Cấu hình):
+
+```python
+config = Config(
+    client_id="YOUR_CLIENT_ID",
+    api_key="YOUR_API_KEY",
+    api_secret="YOUR_API_SECRET",
+    download_hosts=["files.example.com"],     # host hoặc host:port; ví dụ minh hoạ
+)
+```
+
+**Bảo mật:** link tải chứa token dùng một lần, nên SDK không bao giờ in hoặc ghi link (không có trong log, thông báo lỗi hay `OHLCFile`). Access token chỉ được gửi tới link https trên host của `api_url` hoặc host trong `download_hosts` (IP literal chỉ khi được liệt kê); link http chỉ được nhận khi chính `api_url` là http, dùng cho thử nghiệm cục bộ; link khác bị từ chối bằng `APIError` ("nothing was downloaded from this link": không có gì được tải từ link đó; với lần gọi cần nhiều request, các file đã tải ở request trước đó vẫn còn trong `dest_dir`). SDK không theo redirect. Đừng thêm vào `download_hosts` host bạn không tin cậy, vì access token sẽ được gửi tới đó.
+
+**Lỗi:**
+
+| Tình huống | Exception |
+|------------|-----------|
+| Đầu vào sai (symbol, timeframe, ngày, năm, ngày/năm tương lai, `dest_dir` rỗng, `overwrite`/`limits` sai, khoảng 1m vượt `max_requests`): chưa gửi gì | `ValidationError` |
+| Đích cục bộ: `dest_dir` là một file, không tạo được hoặc không ghi được (kiểm trước khi gửi request nào); đường dẫn đích là thư mục hoặc loại không phải file thường, hoặc không tạo được file tạm (hai trường hợp này chỉ phát hiện sau request liệt kê) | `ValidationError` |
+| Lỗi mạng, lỗi server, link không được phép, file rỗng hoặc quá `max_file_bytes`, hết hạn chót `file_deadline_s` | `APIError` |
+| Câu trả lời liệt kê file bất thường (`files` là null, thiếu hoặc không phải danh sách; một mục không phải object; ngày sai), hoặc lỗi khi ghi file hay khi đổi tên file tạm thành file đích (ví dụ đầy đĩa) | `APIError` |
+| 401 / 403 / 429 do server trả | `AuthenticationError` / `ForbiddenError` / `RateLimitError` |
+| Mã `403214` (link sai, hết hạn hoặc đã dùng) | SDK xin link mới đúng 1 lần cho file đó; lần hai vẫn lỗi thì `ForbiddenError` |
+| Mã `429212` (quá nhiều lượt tải song song) | SDK chờ (theo `Retry-After` nếu có) rồi dùng lại link; hết số lần thử thì `RateLimitError` |
+| Mã `404214` (file không có) | `APIError`, không thử lại |
+| Mã `503207` (server không kiểm được token) | SDK xin link mới và thử lại; hết số lần thử thì `APIError` |
+
+Lỗi TLS/chứng chỉ không được thử lại. `error.headers` của lỗi ở bước tải chỉ giữ key `retry-after` (chữ thường, khác header `Retry-After` của server): `{"retry-after": "<số giây>"}` khi server gửi một số giây nguyên đơn giản, tối đa 30 giây; ngược lại là `{}`.
+
+Lỗi của bước liệt kê (`GET data/file`) cũng được làm sạch như lỗi ở bước tải trước khi tới tay bạn: `response_body` chỉ còn `{"code": ..., "msg": ...}` (hoặc `None`); `msg` là text của server đã che `token=...`, `Bearer ...` và link, ký tự điều khiển thay bằng dấu cách, cắt ở 200 ký tự. `code` của server chỉ được giữ khi khớp `[0-9A-Za-z_-]{1,16}` (không thì `error.code` là HTTP status dạng chuỗi); điều này đúng với `error.code` và `response_body`, còn `str(error)` là thông điệp của server chỉ được làm sạch `token=...`, `Bearer ...`, link và ký tự điều khiển, nên vẫn có thể hiện `code` thô của server. `error.headers` chỉ giữ `retry-after`, `__cause__` và `__context__` bị xóa, và body lồng quá sâu không parse được (`RecursionError`) cho `APIError` với thông báo cố định "The file listing could not be read".
+
+**Lọc dữ liệu bằng pandas/pyarrow** (SDK không phụ thuộc hai gói này; tự cài nếu cần). Tên cột thời gian: xem schema do nhà cung cấp dữ liệu cung cấp.
+
+```python
+import pandas as pd
+
+frames = [pd.read_parquet(f.path) for f in files]
+if frames:
+    df = pd.concat(frames, ignore_index=True)
+    # Lọc theo cột thời gian trong schema của nhà cung cấp dữ liệu, ví dụ:
+    # df = df[(df["<cột thời gian>"] >= start) & (df["<cột thời gian>"] <= end)]
+```
+
+> Tính năng này **chưa được kiểm với server thật**.
 
 ### 3.2. Danh sách chỉ số thị trường
 
@@ -499,6 +638,8 @@ summary = data.market_data.get_board_summary_historical(Board.HOSE, "2025/01/15"
 ```
 
 **Trả về:** `MarketIndexSummary` — có các trường: `index`, `board`, `trading_date`, `index_value`, `index_change`, `index_change_percent`, `total_trade`, `total_trade_value`, `total_advance_stock`, `total_decline_stock`, `total_steady_stock`, ...
+
+`get_index_summary_historical`/`get_board_summary_historical` kiểm `trading_date` ở client (từ 3.4.2): phải là ngày thật dạng `YYYY/MM/DD` (đúng 4-2-2 chữ số), nếu không `ValidationError` ném trước khi gửi (server trả 400213).
 
 ### 3.4. Thông tin chứng khoán
 
@@ -622,6 +763,8 @@ print(f"Account balance: {derivative_balance.account_balance}")
 print(f"Withdrawable: {derivative_balance.withdrawable}")
 ```
 
+**Lưu ý số dư cơ sở (từ 3.4.2):** với tài khoản cơ sở, server hiện gửi `interestLoan`, `overdueFeeLoan`, `advancedCashT0`, `advancedCashT1`, `dividend` là `null` (hoặc không gửi), nên `interest_loan`, `overdue_fee_loan`, `advance_cash_t0`, `advance_cash_t1`, `dividend` đọc ra `0.0`, giống hệt giá trị 0 thật. `EquityAccountBalance` có 5 cờ `has_interest_loan`, `has_overdue_fee_loan`, `has_advance_cash_t0`, `has_advance_cash_t1`, `has_dividend`: cờ chỉ `True` khi response có số, dùng để phân biệt "0" với "không có dữ liệu". Kiểu và giá trị mặc định của các field số không đổi.
+
 ### 4.2. Vị thế (Positions)
 
 ```python
@@ -644,6 +787,8 @@ closed_pos = trading.portfolio.get_closed_derivative_positions("1234568")
 
 **`DerivativePosition`** có các trường: `account_no`, `symbol`, `long`, `short`, `net`, `bid_avg_price`, `ask_avg_price`, `floating_pl`, `trading_pl`, ...
 
+**`Position`** (`equity`, `derivative`): từ 3.4.2 `Position.equity` luôn là `list` (rỗng nếu không có) và `Position.derivative` luôn là `AllDerivativePosition` (rỗng nếu không có), **không bao giờ `None`**, kể cả khi server trả object rỗng. `get_open_derivative_positions`/`get_closed_derivative_positions` trả `[]` cho tài khoản không có phái sinh (trước đây ném `AttributeError`). Code kiểm `position.equity is None`/`position.derivative is None` không còn đúng, hãy kiểm rỗng (`not position.equity`). Bốn method vị thế nhận thêm `query_summary` (mặc định `True`, phải là `bool`, truyền thẳng cho server).
+
 ### 4.3. Sổ lệnh (Order Book)
 
 ```python
@@ -661,6 +806,8 @@ historical_orders = trading.portfolio.get_historical_orders(
 ```
 
 **`Order`** có các trường: `account_no`, `client_request_id`, `order_id`, `symbol`, `side`, `order_type`, `price`, `avg_price`, `quantity`, `os_quantity`, `filled_quantity`, `cancel_quantity`, `status`, `input_time`, `modify_time`, `message`
+
+`get_today_orders`/`get_historical_orders` nhận thêm `symbol` và `order_status` (tuỳ chọn, rỗng thì không gửi; truyền thẳng cho server).
 
 ### 4.4. PPMMR (Purchasing Power / Margin Maintenance Ratio)
 
@@ -861,7 +1008,7 @@ trading.trading.cancel_batch_orders([
 ])
 ```
 
-Tối đa **20 lệnh**/batch (mặc định của server; đổi bằng `Config(max_batch_orders=...)` nếu server nâng giới hạn); SDK kiểm tra toàn bộ trước, một lệnh sai thì cả batch bị từ chối (server cũng vậy).
+Tối đa **20 lệnh**/batch (mặc định của **SDK**: `Config.max_batch_orders = 20`; code server mặc định 50 (`MaxBatchOrderCount`, đặt theo từng môi trường), giá trị production chưa xác nhận; đặt `Config(max_batch_orders=...)` cho khớp môi trường của bạn); SDK kiểm tra toàn bộ trước, một lệnh sai thì cả batch bị từ chối (server cũng vậy).
 `batchRequestId` (ngẫu nhiên, trùng trong ngày → `409` `DuplicateRequestError`) và `batchRequestTime` (thời điểm hiện tại,
 lệch cửa sổ → `400111`) do SDK sinh; chữ ký tính trên toàn body; không bao giờ tự retry.
 
@@ -1044,6 +1191,10 @@ order_book = trading.trading.get_fco_order_book(fco_id="fco-id-here")
 
 > **Lưu ý:** Tất cả các method truy vấn danh sách trên đều hỗ trợ gọi bất đồng bộ với cú pháp `await` tương tự. Các method hỗ trợ thêm tham số tuỳ chọn `page_index` và `page_size` để phân trang.
 
+> **FCO theo ngày (từ 3.4.2):** `get_fco_by_date` (REST) và `list_fco` (WebSocket) chỉ nhận ngày `YYYY/MM/DD`. `from_date`/`to_date` có giờ (`2026/12/01 00:00:00`) → `ValidationError` ném trước khi gửi (server trả 400213; SDK không tự cắt giờ); `None` = không lọc. Đặt FCO vẫn cần `YYYY/MM/DD HH:MM:SS`.
+> `FCOCancelResponse` có `fco_id` và `username`; `username` là định danh người dùng nên không hiện trong `repr()`/`str()`, ứng dụng cũng không nên log nó. `FCOInfo.client_id` cũng bị ẩn khỏi `repr()`.
+> `order_id` của `PlaceOrderResponse`/`ModifyOrderResponse`/`CancelOrderResponse`/`FCOOrder` luôn là `str`: `""` khi server trả `orderId` null hoặc không gửi (trước đây `None`, riêng `FCOOrder` là chuỗi `"None"`).
+
 ---
 
 ## 6. Streaming realtime
@@ -1085,6 +1236,8 @@ Truy cập qua `stream.streaming` (client `Stream` / `AsyncStream`). Cần gọi
 | `on_data` | `Callable[[message], Any]` | Nhận market data (tự parse thành typed message) |
 | `on_trading` | `Callable[[OrderStatusMessage \| FCOOrderUpdateMessage \| PortfolioMessage], Any]` | Nhận trading events |
 | `on_heartbeat` | `Callable[[HeartbeatMessage], Any]` | Nhận heartbeat |
+| `on_close` | `Callable[[CloseInfo], Any] \| None` | Gọi 1 lần mỗi lần server (hoặc mạng) ngắt kết nối, kể cả `Trading WebSocket` (xem bên dưới) |
+| `last_close_info` | `CloseInfo \| None` (chỉ đọc) | Lần đóng gần nhất; `None` trước lần đóng đầu tiên |
 
 > **Lưu ý:** Tất cả subscribe/unsubscribe methods đều hỗ trợ tham số `on_response` — callback cho
 > **ack** của server (`{"method","channel","status","message"}`). Nó **không** thay thế `on_data`/`on_trading`.
@@ -1100,20 +1253,41 @@ Truy cập qua `stream.streaming` (client `Stream` / `AsyncStream`). Cần gọi
 | `list_subscription()` | Hỏi server đang subscribe những topic nào → `{"trading": [...], "data": [...]}` |
 
 `interval` của `subscribe_symbol_ohlcv` / `subscribe_index_trade` chỉ nhận **`tick`, `1m`, `5m`**
-(không có 3m); `trade.index` cần mã cụ thể (không dùng `*`/khoảng khi có interval).
+(không có 3m); `trade.index` cần mã cụ thể (một mã hoặc danh sách mã nối bằng `-`, không dùng `*`).
 `subscribe_board`/`subscribe_index` gửi `trade.<mã>@*` (+ `quote`, `room`): server chỉ rải sàn/rổ chỉ số ra các mã thành phần khi có `@*`.
-Mỗi topic chỉ một mã (hoặc khoảng `A-B`); danh sách `VNM,FPT` trong một topic bị `ValidationError` vì server không tách dấu phẩy.
+Bộ lọc dạng `a-b` là **danh sách mã** nối bằng `-`, không phải khoảng theo thứ tự chữ cái: `trade.ACB-SSI-HPG@tick` đăng ký ACB, SSI và HPG. Một danh sách tối đa 100 mã khác nhau, mỗi mã 1 đến 64 ký tự chữ, số hoặc `_`, và mỗi mã tính là 1 trong giới hạn 100 subscription mỗi connection của server. Danh sách không dùng được với interval `@*` (dùng một mã chỉ số/sàn: `trade.VN30@*`). Với `order` và `portfolio`, bộ lọc là `*` hoặc một khoá tài khoản và không bao giờ bị tách theo `-`. `trade.VN30` trần chỉ là khoá chính xác (dùng `@tick` cho một mã, `@*` cho rổ/sàn). Nến `trade.index` (`@tick`, `@1m`, `@5m`) cũng nhận danh sách chỉ số cụ thể (vẫn từ chối `*`). SDK từ chối trước khi gửi: mã thứ 101, mã dài hơn 64 ký tự, ký tự ngoài chữ/số/`_`, danh sách đi với `@*`; dấu phẩy vẫn bị `ValidationError` vì server không tách dấu phẩy (truyền từng mã, mỗi mã một topic). Thông điệp lỗi của topic không hợp lệ không in lại bộ lọc.
 Topic được kiểm tra trước khi gửi — mã chứa ký tự lạ, hoặc loại topic chưa hỗ trợ (`asset.*`, `margin.*`), bị `ValidationError`.
 
 **Tự kết nối lại:** khi socket rớt, SDK mở lại với backoff luỹ thừa + jitter (tối đa 60s), **lấy token mới**
 mỗi lần kết nối (`Authorization: Bearer`, không đưa token lên URL), tự **subscribe lại** mọi topic đã đăng ký, và chủ động
 mở lại socket trước khi token hết hạn (server chỉ kiểm tra JWT lúc connect, không đóng socket khi token hết hạn).
+Hai lần refresh token chủ động (mở lại socket trước hạn) của cùng một stream cách nhau tối thiểu 30s (`WS_TOKEN_REFRESH_MIN_INTERVAL_MS`): nếu ngay sau một lần refresh token vẫn đã/sắp hết hạn (refresh token sắp hết, đồng hồ máy lệch) thì lần sau chờ nốt khoảng này thay vì refresh + reconnect liên tục; lần đầu sau `connect()` không bị giữ.
 Server từ chối kết nối bằng frame `{"code","msg"}`: `401/403` → refresh token đúng 1 lần rồi thử lại, vẫn lỗi thì
-`AuthenticationError`; `429` (quá 10 kết nối/client) → chờ tối thiểu 30s; `5xx` → backoff thường.
+`AuthenticationError`; `429` (quá 10 kết nối/client) → chờ 30s đến tối đa 180s (theo `retryAfter` nếu server gửi, kẹp trong khoảng này); `5xx` → backoff thường.
 Tắt bằng `Config(auto_reconnect=False)`. `disconnect()` đóng hẳn socket và dừng tác vụ nền.
+
+**Close code, ping và reconnect (từ 3.4.2):**
+
+```python
+from ssi_sdk import CloseInfo
+
+def on_close(info: CloseInfo) -> None:
+    print("closed", info.code, info.reason)   # đừng parse info.reason
+
+stream.streaming.on_close = on_close
+```
+
+- `on_close(info)` được gọi **một lần** mỗi lần server (hoặc mạng) kết thúc kết nối, ở stream sync/async và Trading WebSocket sync/async. **Không** gọi khi bạn tự `disconnect()`/`close()`, và **không** gọi khi server từ chối ngay lúc bắt tay (HTTP 403, hoặc close 1008 dùng làm từ chối): khi đó bạn nhận `AuthenticationError`/`ForbiddenError`/`TradingWSError`.
+- `info.code` là `int`: `1006` khi socket đứt mà không có close frame, `1005` khi close frame không có status. `info.reason` là text ngắn của server, đã loại ký tự điều khiển, tối đa 120 ký tự / 123 byte; chỉ để tham khảo, không phải hợp đồng. Callback là coroutine chạy ở client async; ở client sync thì **không chạy**. Lệnh Trading đang chờ khi server đóng socket báo `WebSocketError` có đuôi `(code 1008, reason "...")`.
+- Log: 1000/1001 ở mức info, mã khác ở warning (chỉ code và reason ngắn); hai dòng log "connection closed" cũ chuyển sang debug. Cách reconnect không đổi.
+- **Ping của stream sync (đổi mặc định):** client sync gửi WebSocket ping mỗi 20 giây và coi kết nối mất nếu không có pong sau 10 giây (trước đây không ping nên socket half-open không bị phát hiện). Mất pong → socket đóng và reconnect như bình thường nếu `auto_reconnect=True`. Giá trị cố định trong SDK, không cấu hình qua `Config`; client async giữ mặc định của thư viện `websockets` (20 s / 20 s).
+- **Reconnect không replay:** server không resume phiên và không gửi lại tin phát trong lúc rớt, nên có thể mất tin; SDK chỉ subscribe lại các topic đã đăng ký (sự kiện `reconnected`). Nếu cần dữ liệu đầy đủ, hãy lấy lại snapshot qua REST sau khi nhận `reconnected`. Trading WebSocket cũng không resume. Sau reconnect SDK chỉ gửi lại những gì còn đang subscribe: `unsubscribe` không có topic xoá cả kênh, topic/kênh khác nhau chỉ ở hoa/thường tính là một, tối đa 100 topic được gửi lại (giới hạn của server, có cảnh báo khi nhớ nhiều hơn).
+- **Ack subscribe bị từ chối một phần:** khi server trả `ok` nhưng từ chối một phần (`Invalid`, `Denied`, `Rejected (subscription limit reached)`), SDK ghi 1 dòng warning chỉ có loại và số lượng (không tên topic, không text server). Không có event/callback mới; muốn nhận kết quả có kiểu thì dùng `*_with_ack` của Trading WebSocket (mục 6.7).
 
 **Message theo `eventType`:** `orderEvent` → `OrderStatusMessage`, `orderMatchEvent` → `OrderMatchMessage`
 (khớp lệnh), `clientPortfolioEvent` → `PortfolioMessage` (chỉ tài khoản phái sinh); loại lạ trả về dict thô.
+
+Từ 3.4.2: `PortfolioMessage` có thêm `notify_id`, `connection_id` (chuỗi; `""` khi thiếu/null; `notifyId` 0 → `"0"`); `OrderStatusMessage.notify_id`/`OrderMatchMessage.notify_id` cũng cho `"0"` khi server gửi 0; `FCOOrderUpdateMessage.price` mặc định `"0"` khi frame không có `price`; `FCOOrderUpdateMessage.username` ẩn khỏi `repr()`; `OrderStatusMessage.message` luôn là `rejectReason` (text `errorMessage` nằm ở `error_message`); `IntervalMessage.type` luôn là `DataType.TRADE` kể cả nến chỉ số; `StreamingType.FCO_ORDER` = `"fcoEvent"`.
 
 ### 6.0. Muốn nhận gì thì dùng method nào
 
@@ -1275,6 +1449,10 @@ ws.close()
 
 - Mỗi lệnh là một frame `{id, method, params, signature?, timestamp}`. `params` được serialize **một lần**,
   ký (RSA-SHA256) rồi chèn nguyên văn; ký trên chuỗi khác sẽ bị server trả `401013`.
+- Định dạng chữ ký: `trading_ws(auth, signature_encoding=...)`. Mặc định `"auto"` ký **hex** (định dạng server kiểm, giống
+  REST), tương đương `"hex"`; `"base64"` ký base64. Mọi chế độ: lệnh bị từ chối chữ ký (`401006`/`401008`/`401013`) ném
+  `TradingWSError` (giữ mã lỗi server) **ngay**, SDK **không gửi lại** lệnh đó, kể cả bằng định dạng khác (từ 3.4.2; trước
+  đó `"auto"` ký base64 trước rồi gửi lại một lần bằng hex).
 - Method ghi trạng thái (`order.place/amend/cancel/batchNew/batchCancel`, `fco.place/cancel`) cần
   `Config.private_key`; thiếu thì **không gửi**. Query (`query.*`, `fco.list/orderbook/statusHistory`) không ký.
 - `place_order` trả **ack** (`PD`); kết quả thật đến qua topic `order.<account>` (mục 6.4). Một `id` có thể nhận
@@ -1282,9 +1460,21 @@ ws.close()
 - Lỗi: `TradingWSError` (`status`, `error_code`, `server_message`), ví dụ `RATE_LIMIT_EXCEEDED` (429),
   `METHOD_NOT_FOUND` (404), `401013`. `ws.client.rate_limit` giữ `limit/remaining/resetMs` của phản hồi gần nhất.
 - **Không bao giờ tự retry** khi timeout (lệnh có thể đã được nhận): đối soát qua event hoặc `query_order_book`.
-  Batch tối đa `Config.max_batch_orders` lệnh (mặc định 20); `batchRequestId`/`batchRequestTime` do SDK sinh. Chỉ `wss://`.
+  Batch tối đa `Config.max_batch_orders` lệnh (mặc định của SDK là 20; server có thể khác, xem mục 5.3b); `batchRequestId`/`batchRequestTime` do SDK sinh. Chỉ `wss://`.
 - Tên tham số của `query_*` lấy theo tham số REST tương ứng (tài liệu server không liệt kê riêng).
 - Nhận event lệnh trên chính socket này: `ws.subscribe_order_events(account_no)` rồi đọc ở `ws.client.on_event` (frame `{channel, topic, data}`); `*` chỉ hợp lệ khi token sở hữu mọi tài khoản, nếu không ack báo `Denied (account)`.
+- **Batch có kiểu (từ 3.4.2):** `ws.place_batch_orders(orders)`/`ws.cancel_batch_orders(orders)` (sync và async, cùng input với REST) trả `BatchOrderResponse` (`batch_request_id`, `results[]` với `client_request_id`, `order_id`, `status`, `success`, `error_code`, `error_message`, `client_cancel_id`). `success=True` chỉ nghĩa server đã **nhận** lệnh; kết quả cuối của từng lệnh nằm ở event `order.<account>`. `results` thiếu/null/lạ → danh sách rỗng. `batch_new_orders`/`batch_cancel_orders` giữ nguyên, vẫn trả `TradingWSResponse` thô. Model `BatchOrderResult.success` (cả REST và WS) chỉ `True` khi là bool JSON thật (`"false"`, `1`, `"true"`, null đều là `False`), và `BatchOrderResponse.from_dict` không ném khi dữ liệu không phải dict.
+- `ws.fco_order_book(fco_id, page_index=1, page_size=10)`: phân trang tuỳ chọn (mặc định như trước); giá trị không phải số nguyên >= 1 (hoặc `bool`, hoặc > 2**53-1) → `ValidationError` trước khi gửi; SDK không đặt trần cho `page_size`. `ws.list_fco(...)` chỉ nhận ngày `YYYY/MM/DD` (xem mục 5.5.4).
+- `ws.query_order_book(...)`: `from_date` và `to_date` **bắt buộc** (định dạng `YYYY/MM/DD`; thiếu, `None`, rỗng hoặc không phải chuỗi → `ValidationError` ngay, không gửi frame, thay vì nhận lỗi 400004 từ server); `symbol`, `order_status`, `page_index`, `page_size` tuỳ chọn.
+- **Subscribe có ack (từ 3.4.2):** `ws.subscribe_order_events_with_ack(account_no, timeout_ms=None)`, `ws.subscribe_portfolio_events_with_ack(account_no, timeout_ms=None)` và `ws.client.subscribe_with_ack(channel, topics, timeout_ms=None)` chờ ack của server rồi trả `SubscribeAckResult` (`method`, `channel`, `status`, `message`, `subscribed`, `rejected`, `partial`, `unparsed`); `SubscribeAckResult` và `RejectedCategory` import từ `ssi_sdk` (không qua `ssi_sdk.models`). `status` chỉ là `ok` hoặc `error` (không phân biệt hoa/thường); `error` hoặc giá trị lạ → `TradingWSError` (`error_code == "SUBSCRIBE_ERROR"`); quá `timeout_ms` (mặc định `request_timeout_ms`) hoặc kết nối đóng khi đang chờ → `WebSocketError`. `message` do **SDK dựng** (không phải text server, vì text server chứa tên topic = số tài khoản): dùng `subscribed`, `rejected`, `partial`. `unparsed=True` nghĩa là có phần text không nhận diện và đã bị bỏ: coi kết quả là chưa đầy đủ. Ack `ok` nhưng từ chối một phần vẫn có `status == "ok"`: kiểm `partial`/`rejected`. Các lần gọi chạy lần lượt; **không** gọi từ trong `on_event`; hàm `subscribe*` cũ giữ nguyên và không chờ.
+- Giới hạn của `*_with_ack`: ack của Trading WebSocket không có `id`, chỉ khớp theo method + channel. Nếu một lần gọi hết thời gian, ack đến muộn có thể bị lần subscribe kế tiếp trên cùng channel nhận nhầm: sau timeout hãy chờ và kiểm lại trạng thái trước khi subscribe lại cùng channel. Frame từ chối của server (không `id`, có `code` và `msg`) trong lúc chờ ack ném `TradingWSError` với text server nguyên văn (có thể chứa tên topic/số tài khoản): đừng log khi chưa che.
+- `ws.on_close`/`ws.last_close_info`: xem mục 6 (Close code). `TradingWSResponse.server_processing_time` (mili-giây, `None` khi thiếu hoặc không phải số hữu hạn; chỉ có ở phản hồi trực tiếp của lệnh). `TradingEvent`, `TradingEventKind` (export từ `ssi_sdk`): `TradingEvent.from_frame(frame)` đổi frame broadcast `{channel, topic, data}` thành event có `kind` là `order`, `portfolio` hoặc `unknown`; `topic` và `data` không hiện trong `repr()`. `on_event` vẫn nhận dict thô.
+
+```python
+ack = await ws.subscribe_order_events_with_ack("1234561", timeout_ms=5000)
+if ack.partial:
+    ...   # một phần topic bị từ chối: xem ack.rejected, ví dụ [RejectedCategory("Denied (account)", 1)]
+```
 
 ### 6.6. Ví dụ streaming hoàn chỉnh (async)
 
@@ -1342,6 +1532,7 @@ except SSIError as e:
 |-----------|-------|
 | `SSIError` | Base exception — có `message`, `code`, `status_code`, `response_body`, `headers` |
 | `AuthenticationError` | Xác thực thất bại (sai credentials, token hết hạn) |
+| `ForbiddenError` | (con của `AuthenticationError`, từ 3.4.2) HTTP 403 ở REST và frame `{"code":403}` của stream WebSocket; `except AuthenticationError` cũ vẫn bắt được, hãy bắt `ForbiddenError` trước để tách khỏi 401. Trading WebSocket vẫn dùng `TradingWSError` (status 403) |
 | `APIError` | API trả về lỗi — `code` là **mã lỗi của server** (vd `400107`; nếu server không gửi thì là HTTP status dạng chuỗi), `status_code` là HTTP status, `response_body` đã che dữ liệu nhạy cảm |
 | `DuplicateRequestError` | (con của `APIError`) HTTP 409 — `clientRequestId`/`batchRequestId` đã dùng trong ngày |
 | `SmartOTPPendingError`, `SmartOTPRejectedError` | (con của `AuthenticationError`) Smart OTP chưa approve kịp / bị từ chối hoặc hết hạn |
@@ -1369,6 +1560,8 @@ except APIError as e:
     print(f"API error {e.status_code}: {e.message}")
 ```
 
+**Mã lỗi mới trong `ServerErrorCode` (từ 3.4.2):** `REFRESH_TOKEN_WRONG_TYPE` (401106), `REFRESH_TOKEN_MISSING_JTI` (401107), `REFRESH_TOKEN_MISSING_KEY_ID` (401108), `REQUEST_CANCELLED` (499), `TOKEN_CLIENT_ID_MISMATCH` (500100), `TOKEN_SCOPES_CLAIM_MISSING` (500101); `ServerErrorCode.from_value(...)` nhận ra chúng. Tên lấy theo `msg` tiếng Anh trong file ánh xạ mã lỗi của server. **Nghĩa không giống nhau giữa các API:** ở Data.Api và Portal.Api, 401106-401108 là "OTP giao dịch sai/hết hạn/thiếu device token" và 500100/500101 là lỗi nội bộ của trading engine/order router; nghĩa "refresh token" chỉ chắc chắn ở nơi mã được phát (route refresh của auth). Chưa được đội server xác nhận. Hãy rẽ nhánh theo **số mã và API**, không chỉ theo tên. 401106-401108 thuộc `REFRESH_REAUTH_CODES` (cần OTP mới); 499 và 5001xx không đổi cách SDK ánh xạ/retry lỗi. Bốn cặp mã dùng chung một giá trị (alias có sẵn): 400104 (`OTP_SEND_FAILED`/`SYMBOL_REQUIRED`), 401105 (`INVALID_API_CREDENTIAL`/`TOKEN_WITHOUT_OTP`), 401114 (`PUSH_APPROVAL_PENDING`/`SMART_OTP_PENDING`), 401013 (`SIGNATURE_MISMATCH`/`SIGNATURE_INVALID`).
+
 ---
 
 ## 8. Cấu hình nâng cao
@@ -1384,6 +1577,46 @@ config = Config(
 )
 ```
 
+**Cảnh báo:** log DEBUG chứa dữ liệu nghiệp vụ như nội dung lệnh và số dư dù bí mật đã được che; không bật DEBUG trên production, và coi log DEBUG là dữ liệu nhạy cảm.
+
+Ở mức khác (mặc định `"INFO"`) SDK không in thêm gì và không tốn chi phí che dữ liệu. Các dòng đi qua logger `ssi_sdk` (mặc định in ra stdout). Mỗi lần gọi REST in 1 dòng request và 1 dòng response. Các trường: method, đường dẫn (không có query), `query` (đã che), `headers`, `body` (đã che), `status`, `ms` (thời gian), và `size` (byte). Header chỉ hiện giá trị nếu thuộc danh sách cho phép (`Accept`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Encoding`, `Content-Length`, `Content-Type`, `Date`, `Retry-After`, `User-Agent`, `X-RateLimit-Limit`, `X-RateLimit-Remaining` và các header mã request/trace như `X-Request-Id`, `X-Correlation-Id`, `traceparent`); header khác chỉ hiện tên kèm `[redacted]`; `Authorization` hiện `Bearer [redacted]`. Mã request/trace không phải trường riêng: nó chỉ xuất hiện trong `headers`, khi server gửi một trong các header mã ở trên. `body` là `-` khi rỗng, `[binary N bytes]` với body nhị phân, `[stream]` với body dạng luồng. Lời gọi không nhận được phản hồi in `<-- METHOD path error=<loại exception> ms=<n>`. Ví dụ (giá trị giả, header rút gọn):
+
+```
+--> POST /api/v3/trading/order query=- headers={"Accept":"application/json","Authorization":"Bearer [redacted]","Content-Type":"application/json"} body={"accountNo":"***789","symbol":"VNM","price":25500,"volume":100,"code":"[redacted]"} size=86
+<-- POST /api/v3/trading/order status=200 ms=41 size=87 headers={"Content-Length":"87","Content-Type":"application/json","X-Request-Id":"req-0001"} body={"orderId":"1234","accountNo":"***789","price":25500,"volume":100,"symbol":"VNM"}
+```
+
+**Tải file OHLC (mục 3.1b)** gồm nhiều request và in từng request. Các tag: `[seg i/N]` là request liệt kê thứ `i` trong `N` (khoảng 1m cần nhiều request), `[file k/M]` là file thứ `k` trong `M` file của request liệt kê đó mà SDK xử lý (file đã được request liệt kê trước trả về thì bị bỏ, nên `M` có thể nhỏ hơn số `dataLink` trong response liệt kê), `try=k` là lần thử thứ `k` (hiện từ lần 2, tính cả request xin link mới). Bước liệt kê (`GET data/file`) in đầy đủ các dòng đã che; `dataLink` bị che hoàn toàn. Bước tải (`GET data/download`) chỉ in metadata: không có nội dung file, link hay tên file:
+
+```
+<-- [seg 1/2] GET /api/v3/data/file status=200 ms=120 size=1480 headers={...} body={"files":[{"dataLink":"[redacted]",...}]}
+--> [seg 1/2][file 3/5] GET /api/v3/data/download
+<-- [seg 1/2][file 3/5] GET /api/v3/data/download status=200 ms=1840 size=5242880
+```
+
+**Quy tắc che (tóm tắt; mã nguồn: `ssi_sdk/utils/http_log.py`):**
+
+- Che hoàn toàn thành `[redacted]`: mật khẩu, API key và secret, token, OTP/PIN, chữ ký, giá trị session và cookie, định danh khách hàng, `clientId`, `deviceId`, `username`, `dataLink`, `transactionId`, `accountName`. Khóa được nhận theo một phần của tên, không phân biệt hoa thường, `_` và `-`, nên một phần tên ngắn có thể che cả khóa vô hại.
+- Số tài khoản giữ 3 ký tự cuối (`***789`); từ 3 ký tự trở xuống thì che hoàn toàn.
+- Body của lời gọi `/api/v3/auth/` (token, refresh, yêu cầu OTP), cả request lẫn response, không bao giờ được in: `[redacted: auth body]`.
+- `code` chỉ bị che trong body request của `/api/v3/trading/` (lệnh, FCO), nơi nó là OTP; ở chỗ khác nó là mã lỗi của server và vẫn hiện.
+- Dữ liệu nghiệp vụ (giá, khối lượng, mã chứng khoán, số dư, id lệnh) KHÔNG bị che.
+- Nếu việc che bị lỗi, trường đó hiện `[redacted: unable to log body]` (hoặc `headers`, `query`): chặn khi có nghi ngờ (fail closed). Cũng xảy ra với JSON lồng sâu hơn 64 tầng, với trường mất hơn 250 ms để che, và với JSON hỏng có chứa từ khóa nhạy cảm hoặc dấu `\`.
+- Kích thước: văn bản sau khi che bị cắt ở 4096 byte và kết thúc bằng `[truncated N bytes]`. Body trên 4 MiB không được đọc (`[body skipped: N bytes]`). Body trên 64 KiB không được che trọn vẹn: chỉ một đoạn đầu (16 KiB, rồi 128 KiB nếu cần thêm chữ) được che và cắt; bí mật bắt đầu trong đoạn đó nhưng kết thúc ngoài đoạn sẽ bị che tới hết đoạn.
+
+**Giới hạn đã biết** (việc che theo mẫu chữ nên có thể bỏ sót bí mật không có từ khóa đi kèm):
+
+- số tài khoản hoặc token trần trong văn bản tự do, ngoài các dạng mà bộ che nhận ra;
+- JSON lồng trong nhiều tầng escape chuỗi (từ 5-6 tầng) và văn bản bị escape kép;
+- cú pháp JSON hỏng trong query, đường dẫn hoặc header;
+- `Basic <credentials>` nằm ngoài header `Authorization`;
+- từ khóa dính liền với chữ khác, không có dấu phân cách;
+- từ khóa có dấu phân cách xen giữa, như `pass_word=VALUE` hoặc `pass-word=VALUE`, trong văn bản tự do hoặc giá trị chuỗi (làm khóa JSON thì `pass_word` vẫn bị che);
+- có thể che dư: văn xuôi bình thường như `Bearer bonds` cũng bị che;
+- `N` trong `[truncated N bytes]` chỉ xấp xỉ với body lớn có thụt dòng.
+
+Log DEBUG của `httpx` và `httpcore` (chỉ có khi bạn tự bật các logger đó) cũng đã được lọc: `token=...`, giá trị tài khoản và định danh trong query của URL, cùng các header `Authorization`, cookie, `X-Signature` và mọi header có tên chứa key, token, secret, signature hoặc session (cả link, location, credential) bị che.
+
 ### Tuỳ chỉnh retry & rate limit
 
 ```python
@@ -1395,6 +1628,14 @@ config = Config(
     retry_delay_ms=1_000,
     rate_limit_per_second=5,
 )
+```
+
+**Retry của `GET` (mặc định bật từ 3.4.2):** request `GET` (client sync `RestClient` và async `AsyncRestClient`) được retry tự động tối đa `Config.max_get_retries` lần (mặc định 3, tức tối đa 4 lần gọi) khi HTTP 502/503/504, lỗi kết nối tầng mạng (không tính lỗi TLS/chứng chỉ) và timeout. Chờ tăng dần từ 0.5 s kèm jitter, tối đa 5 s mỗi lần và 15 s tổng; `Retry-After` hợp lệ của 502/503/504 (số giây nguyên hoặc ngày HTTP chuẩn) được tôn trọng tới 10 s (giá trị `0`, ngày HTTP đã qua hoặc bằng bây giờ, hoặc lớn hơn 86400 s (1 ngày) bị bỏ qua và dùng backoff thường; giá trị dùng được bị kẹp ở 10 s). Retry timeout giữ khoảng chờ theo `retry_delay_ms` (không jitter) và dùng chung ngân sách này, nên số lần retry timeout của `GET` mặc định giảm từ 5 xuống 3 và mỗi lần chờ tối đa 5 s. Không retry `POST/PUT/DELETE/PATCH` (lệnh, chuyển tiền, xác thực), mọi 4xx, 500, 429 (có cơ chế chờ riêng) hay lời gọi bị huỷ. Mỗi lần retry đi qua rate limiter và ghi một dòng WARNING `GET retry n/N after HTTP 503: waiting X ms` (không có URL/token). Ứng dụng cần timeout tổng ngắn nên tính tới 4 lần gọi cộng tối đa 15 s chờ, hoặc đặt `max_get_retries=0` để tắt hẳn (kể cả retry timeout).
+
+```python
+config = Config(client_id="YOUR_CLIENT_ID", api_key="YOUR_API_KEY", api_secret="YOUR_API_SECRET",
+                max_get_retries=0,          # tắt retry GET
+                accept_language="vi")       # tuỳ chọn: header Accept-Language cho REST
 ```
 
 ---
@@ -1435,7 +1676,7 @@ orders: list[BatchPlaceOrderItem] = [
 |---------|----------|
 | Đặt/sửa/huỷ lệnh, FCO | `deviceId` luôn là id của máy đang chạy (`get_device_id()`), không cấu hình được |
 | FCO | `from`/`to` khi đặt lệnh bắt buộc dạng `YYYY/MM/DD HH:MM:SS`, `from <= to`, cửa sổ tối đa 31 ngày (server không kiểm, SDK kiểm) |
-| Retry | Chỉ `GET` được retry khi timeout; `POST/PUT/DELETE` (auth, lệnh, FCO) không bao giờ |
+| Retry | Từ 3.4.2 `GET` còn được retry mặc định khi 502/503/504, lỗi kết nối và timeout (tối đa 3 lần, `Config.max_get_retries`, xem mục 8); `POST/PUT/DELETE/PATCH` (auth, lệnh, FCO) không bao giờ |
 | Lỗi | `APIError.code` = mã lỗi server (giữ `status_code` cho HTTP status); HTTP 200 + `code` khác 200/204 → `APIError` |
 | Token | `expires_at <= 0` coi là hết hạn; refresh có lock (single-flight); không refresh được → `ReauthenticationRequired` |
 | Account | `account_type` không còn mặc định `Cash` (thiếu → `None`; lạ → chuỗi gốc) |
@@ -1443,6 +1684,13 @@ orders: list[BatchPlaceOrderItem] = [
 | Giá | Giá lệnh/FCO gửi dạng chuỗi thập phân; `PlaceOrderRequest.price` giữ nội bộ là `Decimal` |
 | Streaming | `on_response` không ghi đè `on_data`; interval chỉ `tick/1m/5m`; `OrderStatusMessage.price`/`avg_price` là `Decimal` (hoặc chuỗi cho ATO/ATC/MP) |
 | `require_non_empty` | `0`/`False` không còn bị coi là "thiếu" (kiểm tra khoảng giá trị dùng `require_positive`…) |
+| Retry `GET` (3.4.2) | Mặc định bật cho cả client sync/async: `Config.max_get_retries = 3` (xem mục 8); timeout `GET` mặc định từ 5 lần giảm còn 3 lần và mỗi lần chờ tối đa 5 s; `max_get_retries=0` tắt hẳn |
+| Dữ liệu thị trường (3.4.2) | Body có `code` khác 200/204 → `APIError` kể cả khi có `data` (`get_ohlc_*`, `get_securities_summary*`, `get_master_data*`, `get_corporate_actions*`, `get_indexes*`, `get_index_summary*`, `get_board_summary*`, `get_securities_info*`); trước đây trả danh sách/rỗng |
+| Vị thế (3.4.2) | `Position.equity`/`Position.derivative` không còn `None` (xem mục 4.2); `get_open/closed_derivative_positions` trả `[]` thay vì ném `AttributeError` |
+| Streaming sync (3.4.2) | Client sync gửi ping 20 s, mất pong sau 10 s thì ngắt và reconnect (trước đây không ping) |
+| Topic (3.4.2) | Bộ lọc `a-b` là **danh sách mã** (tối đa 100 mã, mỗi mã 1-64 ký tự chữ/số/`_`), không phải khoảng; thông điệp lỗi topic không in lại bộ lọc |
+| FCO / order book (3.4.2) | `fco.list` chỉ nhận ngày `YYYY/MM/DD` (có giờ → `ValidationError`); `query_order_book` bắt buộc `from_date`/`to_date` |
+| Model (3.4.2) | `notify_id` giữ `"0"` khi server gửi 0; `FCOOrderUpdateMessage.price` mặc định `"0"`; `order_id` luôn `str`; `BatchOrderResult.success` chỉ `True` với bool JSON thật; `FCOInfo.client_id`/`FCOOrderUpdateMessage.username` ẩn khỏi `repr()` |
 
 **Deprecated (còn dùng được, phát `DeprecationWarning`):**
 
@@ -1453,8 +1701,9 @@ orders: list[BatchPlaceOrderItem] = [
 | `OrderStatusMessage.modify_time` | `modified_time` |
 | `PortfolioMessage.total_asset` / `cash_balance` / `stock_value` | server không gửi — luôn `None` |
 | `get_ohlc_1week_historical` / `get_ohlc_1month_historical` | server không hỗ trợ — ném `ValidationError` |
+| `SecuritiesInfo.index`, `SecuritiesSummary.ceiling`/`floor`/`ref_price` | server không gửi (luôn `None`, đọc không phát cảnh báo): lấy giá trần/sàn/tham chiếu bằng `get_master_data()`. Chưa xoá, dự kiến xoá ở bản major |
 
-**Chưa hỗ trợ:** tải OHLC hàng loạt (`download_ohlc_1minute`, `download_ohlc_1day`: luôn ném `NotImplementedError`, server chưa có endpoint `data/file`).
+**Đã gỡ (3.4.2):** `download_ohlc_1minute` và `download_ohlc_1day` (vốn luôn ném `NotImplementedError`) đã bị gỡ hẳn, không có alias: gọi chúng nay ném `AttributeError`. Dùng bốn method `download_ohlc_by_date`, `download_ohlc_by_range`, `download_ohlc_by_year`, `download_ohlc_daily_history` (mục 3.1b); chưa kiểm với server thật.
 Trading WebSocket (`/ws/v3/trading`): xem mục 6.7.
 
 ---
@@ -1619,6 +1868,22 @@ from ssi_sdk.models import Account, OHLCData, PlaceOrderResponse, TradeMessage, 
 | `volume` | `int` | Khối lượng |
 | `value` | `float \| int` | Giá trị giao dịch |
 
+**`OHLCFile`** — Một file OHLC Parquet đã tải (trả về bởi `download_ohlc_*`, mục 3.1b; không chứa link tải hay token)
+
+| Trường | Kiểu | Mô tả |
+|--------|------|-------|
+| `path` | `str` | Đường dẫn tuyệt đối của file, nằm trong `dest_dir` |
+| `symbol` | `str` | Mã chứng khoán (chữ hoa) |
+| `timeframe` | `Timeframe` | `MINUTE_1`, `MINUTE_15` hoặc `DAY_1` (lịch sử ngày) |
+| `period_start` | `date \| None` | Ngày đầu file phủ (1m: thứ Hai của tuần; 15m: mùng 1 của tháng); `None` với lịch sử ngày |
+| `period_end` | `date \| None` | Ngày cuối file phủ (1m: Chủ nhật; 15m: cuối tháng); `None` với lịch sử ngày |
+| `size_bytes` | `int` | Số byte đã ghi, hoặc kích thước file có sẵn khi `already_existed` |
+| `already_existed` | `bool` | `True` khi file đã có và `overwrite=False` nên không tải; `False` khi vừa tải (kể cả khi thay file cũ bằng `overwrite=True`) |
+
+**`DownloadLimits`** — Giới hạn của một lần tải file OHLC (`limits=` hoặc `market_data.download_limits`): `max_file_bytes: int` (2 GiB), `max_requests: int` (60), `file_deadline_s: float` (1800). `max_attempts` và `chunk_size` là nội bộ. Xem mục 3.1b.
+
+**Chuỗi thập phân thô `<tên>_raw` (từ 3.4.2):** `OHLCData` (6 field, gồm `volume_raw`), `MarketIndexSummary` (14), `SecuritiesInfo` (6) và `SecuritiesSummary` (15) có thêm tổng cộng 41 field chuỗi `<tên>_raw` (ví dụ `open_price_raw`, `index_value_raw`, `i_nav_raw`) ở cuối dataclass: giá trị đúng như Data API gửi (`""` khi thiếu/null; số JSON thành chuỗi của số đó). Các field số cũ không đổi và chỉ là xấp xỉ; dùng `Decimal(x_raw)` khi cần chính xác (vd `OHLCData.volume` là `int` đã cắt phần lẻ, `volume_raw` giữ nguyên). Không có `_raw` cho field đếm nguyên, `MasterData` và `SecuritiesSummary.ceiling`/`floor`/`ref_price`. `SecuritiesInfo.index` và `SecuritiesSummary.ceiling`/`floor`/`ref_price` đã deprecated (server không gửi, luôn `None`).
+
 **`MarketIndexes`** — Thông tin chỉ số
 
 | Trường | Kiểu | Mô tả |
@@ -1738,6 +2003,7 @@ from ssi_sdk.models import Account, OHLCData, PlaceOrderResponse, TradeMessage, 
 | `advance_cash_t0` / `advance_cash_t1` | `float` | Ứng trước T+0/1 |
 | `hold_subscription` | `float` | Giữ đăng ký |
 | `dividend` | `float` | Cổ tức chờ về/đã ghi nhận |
+| `has_interest_loan` / `has_overdue_fee_loan` / `has_advance_cash_t0` / `has_advance_cash_t1` / `has_dividend` | `bool` | `True` khi response có số cho field tương ứng (server hiện gửi `null` cho 5 field này ở tài khoản cơ sở) |
 
 **`DerivativeAccountBalance`** — Số dư tài khoản phái sinh
 
@@ -2068,9 +2334,9 @@ from ssi_sdk.models import Account, OHLCData, PlaceOrderResponse, TradeMessage, 
 
 ### Clients & Services
 
-> **Hướng dẫn cho dev/AI agent**: [`AGENT.md`](AGENT.md). **Integration test với API thật**: [`tests/integration/README.md`](tests/integration/README.md).
+> **Hướng dẫn cho dev/AI agent**: [`AGENT.md`](AGENT.md).
 >
-> **Danh mục đầy đủ mọi method public** (chữ ký + mô tả, sinh tự động từ code): [`API_METHODS.md`](API_METHODS.md).
+> **Danh mục đầy đủ mọi method public** (chữ ký + mô tả, bảo trì tay từ 3.4.2, đối chiếu với code; repo không có generator): [`API_METHODS.md`](API_METHODS.md).
 
 | Client | Service | Truy cập | Mô tả |
 |--------|---------|---------|-------|
