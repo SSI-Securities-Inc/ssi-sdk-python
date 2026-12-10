@@ -71,7 +71,7 @@ class ServerErrorCode(BaseEnum):
     (``400104`` is both "OTP could not be sent" and "symbol is required").
     ``from_value`` returns ``None`` for any other code, so an unknown code never raises.
     Note the signature codes (4010xx) do not line up with the server's own
-    ``error-code-mapping.json`` (server issue S1): trust the number, not the mapped text.
+    ``error-code-mapping.json`` (a known server-side mismatch): trust the number, not the mapped text.
     """
 
     # -- auth / account / OTP
@@ -109,8 +109,23 @@ class ServerErrorCode(BaseEnum):
     SYMBOL_INVALID_CHARACTERS = 400006
     FROM_AFTER_TO = 400202
     BOARD_NOT_ALLOWED = 400208
-    TIMEFRAME_NOT_SUPPORTED = 400210  # also used when from/to are empty (server issue V10)
+    TIMEFRAME_NOT_SUPPORTED = 400210  # also used when from/to are empty (server quirk)
     DATE_FORMAT_INVALID = 400213
     INDEX_SUMMARY_NEEDS_ONE_OF = 504207
     SECURITIES_INFO_NEEDS_ONE_OF = 504208
     SECURITIES_SUMMARY_NEEDS_SYMBOL_XOR_INDEX = 504209
+
+    # -- Names follow the ``msg`` of the server's error-code-mapping.json
+    # (FastConnect.Consumer.Api), not its ``msg_vi``; the meaning is not confirmed by the
+    # server team (meaning not confirmed).
+    # 401106-401108 and 500100/500101 can mean something else on FastConnect.Data.Api and the
+    # trading APIs (for 500100/500101 ``msg_vi`` says an internal error at the trading engine / the
+    # order router, ``msg`` says token verification failed): branch on the number plus the API, not
+    # on the name alone. Recognising a code (``from_value``) does not change how an error is
+    # mapped or retried.
+    REFRESH_TOKEN_WRONG_TYPE = 401106  # "Invalid token type: expected refresh token."
+    REFRESH_TOKEN_MISSING_JTI = 401107  # "Refresh token missing jti claim."
+    REFRESH_TOKEN_MISSING_KEY_ID = 401108  # "Refresh token missing key_id claim."
+    REQUEST_CANCELLED = 499  # "Request cancelled"
+    TOKEN_CLIENT_ID_MISMATCH = 500100  # "Token verification failed: client_id mismatch."
+    TOKEN_SCOPES_CLAIM_MISSING = 500101  # "Token verification failed: scopes claim missing."

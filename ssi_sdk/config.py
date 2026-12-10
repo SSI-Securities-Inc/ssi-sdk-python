@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field, fields
 
 from ssi_sdk.constant import (
     DEFAULT_API_URL,
+    DEFAULT_MAX_GET_RETRIES,
     DEFAULT_MAX_RETRIES,
     DEFAULT_OTP_POLL_INTERVAL_MS,
     DEFAULT_OTP_POLL_MAX_WAIT_MS,
@@ -16,6 +18,7 @@ from ssi_sdk.constant import (
     DEFAULT_TRADING_API_DOMAIN,
     DEFAULT_TRADING_WS_DOMAIN,
     MAX_BATCH_ORDERS,
+    MAX_GET_RETRIES_LIMIT,
     TRADING_WS_PATH,
 )
 from ssi_sdk.exceptions import ValidationError
@@ -27,6 +30,43 @@ _ENDPOINT_DEFAULTS = {
     "trading_api_domain": DEFAULT_TRADING_API_DOMAIN,
     "trading_ws_domain": DEFAULT_TRADING_WS_DOMAIN,
 }
+
+# One language tag only: ASCII letters, digits and ``-``, at most 35 characters. Anything else
+# (spaces, CR/LF, ``,`` ``;`` ``=``, control or non-ASCII characters) could split the header or
+# smuggle a second one, so it is refused rather than cleaned up.
+_ACCEPT_LANGUAGE_RE = re.compile(r"[A-Za-z0-9-]{1,35}")
+
+
+def _check_accept_language(value: object) -> str | None:
+    """Validate ``Config.accept_language``: ``None`` or blank means not sent.
+
+    Raises:
+        ValidationError: If it is not a single language tag (the message never shows the value).
+    """
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or _ACCEPT_LANGUAGE_RE.fullmatch(value) is None:
+        raise ValidationError(
+            "accept_language must be one language tag such as 'vi' or 'en-US': "
+            "ASCII letters, digits and '-', at most 35 characters"
+        )
+    return value
+
+
+def _check_max_get_retries(value: object) -> int:
+    """Validate ``Config.max_get_retries``: ``None`` means the default (3).
+
+    Raises:
+        ValidationError: If it is not an ``int`` (``bool``, ``float`` and ``str`` are refused)
+            between 0 and 10 (the message never shows the value).
+    """
+    if value is None:
+        return DEFAULT_MAX_GET_RETRIES
+    if type(value) is not int or not 0 <= value <= MAX_GET_RETRIES_LIMIT:
+        raise ValidationError(
+            f"max_get_retries must be an integer between 0 and {MAX_GET_RETRIES_LIMIT}"
+        )
+    return value
 
 
 @dataclass(repr=False)
@@ -53,17 +93,35 @@ class Config:
         api_secret: API secret for API authentication.
         private_key: Private key for API authentication.
         timeout_ms: Request timeout in milliseconds.
-        max_retries: Maximum number of retry attempts for failed requests.
-        retry_delay_ms: Base delay in milliseconds between retries (exponential backoff).
+        max_retries: Maximum number of retry attempts after a timeout (POST/PUT/DELETE are not
+            retried unless asked). For a GET it counts against ``max_get_retries`` too, so a GET
+            never retries more than ``max_get_retries`` times in all.
+        retry_delay_ms: Base delay in milliseconds between timeout retries (exponential backoff,
+            at most 5 s per wait).
         rate_limit_per_second: Maximum requests per second (0 = unlimited).
         log_level: Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL).
-        max_batch_orders: Most orders in one batch request. The server's default is 20 (it is
-            configurable): raise this only if SSI raised it. Bigger batches are refused locally.
+        max_batch_orders: Most orders in one batch request. The SDK default is 20. The server's
+            limit (``MaxBatchOrderCount``) is set per environment (code default 50, production
+            value not confirmed): set this to match it. Bigger batches are refused locally.
         proxy: Proxy URL (e.g. 'http://user:pass@host:port' or 'socks5://host:port').
         user_agent: Optional User-Agent for HTTP requests and order payloads.
         auto_reconnect: Re-open a dropped streaming socket automatically.
         otp_poll_interval_ms: Milliseconds between Smart OTP approval polls.
         otp_poll_max_wait_ms: Total milliseconds to keep polling for Smart OTP approval.
+        accept_language: Optional ``Accept-Language`` header for REST requests; ``None`` (the
+            default) or blank sends none, as before. One language tag only, ASCII letters,
+            digits and ``-``, at most 35 characters (``"vi"``, ``"en"``, ``"en-US"``); anything
+            else raises ``ValidationError`` at once, without echoing the value. The server
+            looks for ``vi`` and answers in English otherwise. Errors 403 (missing scope) and
+            429 are always in English. Streaming and trading WebSocket do not send it.
+        max_get_retries: How many times a REST GET is retried after the first call (default 3,
+            so at most 4 calls) on HTTP 502/503/504, a network-level connection error or a
+            timeout, all sharing this one budget. ``0`` turns the retry off (timeouts too). Only
+            GET is ever retried; never POST/PUT/DELETE/PATCH, 4xx, 500 or 429 (which keeps its
+            own wait). Waits grow from 0.5 s with jitter (at most 5 s each, 15 s in all); a valid
+            ``Retry-After`` on 502/503/504 is honoured up to 10 s. Must be an ``int`` from 0 to
+            10 (``None`` means the default); anything else raises ``ValidationError`` at once,
+            without echoing the value.
     """
 
     client_id: str = ""
@@ -85,6 +143,16 @@ class Config:
     auto_reconnect: bool = True
     otp_poll_interval_ms: int = DEFAULT_OTP_POLL_INTERVAL_MS
     otp_poll_max_wait_ms: int = DEFAULT_OTP_POLL_MAX_WAIT_MS
+    accept_language: str | None = None
+    max_get_retries: int = DEFAULT_MAX_GET_RETRIES
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """Validate ``accept_language`` and ``max_get_retries`` on every assignment (init too)."""
+        if name == "accept_language":
+            value = _check_accept_language(value)
+        elif name == "max_get_retries":
+            value = _check_max_get_retries(value)
+        super().__setattr__(name, value)
 
     def __repr__(self) -> str:
         from ssi_sdk.utils.redact import mask, safe_url

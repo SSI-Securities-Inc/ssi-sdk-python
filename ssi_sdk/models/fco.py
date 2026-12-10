@@ -111,7 +111,8 @@ class FCOListRequest:
     Attributes:
         account_no: Trading account number.
         fco_id: Id of the conditional order.
-        type: Message/FCO type.
+        type: FCO type to filter by: an ``FCOType`` member or its raw string; ``None``
+            (default) sends no filter.
         process_status: Processing status of the conditional order.
         symbol: Ticker symbol.
         side: Order side: an ``OrderSide``, or the raw string for an unknown value.
@@ -242,11 +243,14 @@ class FCOInfo:
 
     Attributes:
         fco_id: Id of the conditional order.
+        client_id: User identifier the server returns in ``username``; ``""`` when absent.
+            It identifies a person, so it is left out of ``repr()``/``str()``.
         account_no: Trading account number.
         quantity: Order quantity (shares/contracts).
         price: Price in VND (a word such as ``"ATO"`` for market-priced orders).
         symbol: Ticker symbol.
-        type: Message/FCO type.
+        type: FCO type read from the payload ``type``: an ``FCOType`` member, the raw string
+            for a value this SDK does not know, or ``None`` when absent.
         from_date: Start of the range/window.
         to_date: End of the range/window.
         matched_quantity: Quantity matched so far.
@@ -259,7 +263,7 @@ class FCOInfo:
     """
 
     fco_id: str = ""
-    client_id: str = ""
+    client_id: str = field(default="", repr=False)
     account_no: str = ""
     quantity: int = 0
     price: str = ""
@@ -393,7 +397,8 @@ class FCOOrder:
         status: Status: an enum member, or the raw string for a value this SDK does not
             know.
         detail: Free-text detail from the server.
-        type: Message/FCO type.
+        type: FCO type read from the payload ``type``: an ``FCOType`` member, the raw string
+            for a value this SDK does not know, or ``None`` when absent.
     """
 
     fco_id: str = ""
@@ -433,7 +438,7 @@ class FCOOrder:
             created_time=str(data.get("createdTime", "")),
             updated_time=str(data.get("updatedTime", "")),
             unique_id=str(pick(data, "uniqueId", "uniquedId", "UniqueId", default="")),
-            order_id=str(data.get("orderId", "")),
+            order_id=str(data.get("orderId") or ""),
             matched_quantity=common["matched_quantity"],
             os_quantity=to_int(data.get("osQuantity")),
             avg_price=to_number(data.get("avgPrice"), 0.0),
@@ -837,15 +842,25 @@ class FCOCancelRequest:
 
 @dataclass
 class FCOCancelResponse:
-    """Response to cancelling an FCO."""
+    """Response to cancelling an FCO.
+
+    Attributes:
+        fco_id: Id of the cancelled FCO.
+        username: User identifier the server returns (from the token subject); ``""`` when
+            absent or null. It identifies a person, so it is left out of ``repr()``/``str()``
+            and the SDK never logs it.
+    """
 
     fco_id: str
+    username: str = field(default="", repr=False)
 
     @classmethod
     def from_dict(cls, data: dict) -> FCOCancelResponse:
-        """Create FCOCancelResponse from a dictionary."""
+        """Create FCOCancelResponse from a dictionary (``fcoId``, ``username``)."""
+        username = data.get("username")
         return cls(
             fco_id=str(data.get("fcoId", "")),
+            username="" if username is None else str(username),
         )
 
 

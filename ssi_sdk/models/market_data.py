@@ -27,12 +27,31 @@ def _blank_to_none(value: Any) -> Any:
     return None if value is None or (isinstance(value, str) and not value.strip()) else value
 
 
+def _raw_text(value: Any) -> str:
+    """The exact text of a numeric field as the server sent it, for the ``*_raw`` fields.
+
+    A string is returned unchanged (the server sends decimals as strings, for example
+    ``"12345678901234567.89"``). A JSON number gives its own text: an ``int`` its exact digits,
+    a ``float`` its ``repr`` (digits the parser already dropped cannot be recovered). Missing,
+    ``None``, ``bool``, non-finite, list and dict values give ``""``.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value) if value == value and value not in (float("inf"), float("-inf")) else ""
+    return ""
+
+
 @dataclass
 class DownloadDataRequest:
     """Bulk download data request.
 
-    Deprecated: the server has no ``data/file`` endpoint yet and its final response shape
-    (``dataLink`` vs ``files[]``) is undecided, so nothing uses this model. Do not build on it.
+    Deprecated: the server has ``GET data/file`` and ``GET data/download``, but this SDK does
+    not support them yet, so nothing uses this model. Do not build on it.
     """
 
     symbol: str = ""
@@ -124,6 +143,13 @@ class OHLCData:
         close_price: Closing/last price.
         volume: Traded volume.
         value: Traded value.
+        open_price_raw, high_price_raw, low_price_raw, close_price_raw, volume_raw, value_raw:
+            The server's exact text for the matching number (``""`` when absent). ``volume`` is
+            an ``int`` (truncated), so use ``volume_raw`` if the server sends a fractional volume.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     symbol: str
@@ -134,6 +160,12 @@ class OHLCData:
     close_price: float | int
     volume: int
     value: float | int
+    open_price_raw: str = ""
+    high_price_raw: str = ""
+    low_price_raw: str = ""
+    close_price_raw: str = ""
+    volume_raw: str = ""
+    value_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[OHLCData]:
@@ -154,6 +186,12 @@ class OHLCData:
                 close_price=to_number(item.get("close", 0.0)),
                 volume=to_int(item.get("volume", 0)),
                 value=to_number(item.get("value", 0.0)),
+                open_price_raw=_raw_text(item.get("open")),
+                high_price_raw=_raw_text(item.get("high")),
+                low_price_raw=_raw_text(item.get("low")),
+                close_price_raw=_raw_text(item.get("close")),
+                volume_raw=_raw_text(item.get("volume")),
+                value_raw=_raw_text(item.get("value")),
             )
             for item in data
         ]
@@ -255,6 +293,14 @@ class MarketIndexSummary:
             ``parse_date``).
         total_buy_foreign: Foreign buy volume.
         total_sell_foreign: Foreign sell volume.
+        <field>_raw: For each of the 14 decimal fields above (``total_trade_value``,
+            ``index_change_percent``, ``total_buy_foreign`` ...), the server's exact text
+            (``""`` when absent). Integer counters (``total_trade``, ``total_advance_stock`` ...)
+            have no ``_raw``.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     trading_date: str
@@ -282,6 +328,20 @@ class MarketIndexSummary:
     total_sell_foreign_value: float | None = None
     net_purchases_foreign_volume: float | None = None
     net_purchases_foreign_value: float | None = None
+    total_trade_value_raw: str = ""
+    total_match_value_raw: str = ""
+    total_deal_value_raw: str = ""
+    index_change_raw: str = ""
+    index_change_percent_raw: str = ""
+    index_value_raw: str = ""
+    total_prop_buy_value_raw: str = ""
+    total_prop_sell_value_raw: str = ""
+    total_buy_foreign_raw: str = ""
+    total_buy_foreign_value_raw: str = ""
+    total_sell_foreign_raw: str = ""
+    total_sell_foreign_value_raw: str = ""
+    net_purchases_foreign_volume_raw: str = ""
+    net_purchases_foreign_value_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[MarketIndexSummary]:
@@ -321,6 +381,20 @@ class MarketIndexSummary:
                     item.get("netPurchasesForeignVolume")
                 ),
                 net_purchases_foreign_value=to_opt_float(item.get("netPurchasesForeignValue")),
+                total_trade_value_raw=_raw_text(item.get("totalTradeValue")),
+                total_match_value_raw=_raw_text(item.get("totalMatchValue")),
+                total_deal_value_raw=_raw_text(item.get("totalDealValue")),
+                index_change_raw=_raw_text(item.get("indexChange")),
+                index_change_percent_raw=_raw_text(item.get("indexChangePercentage")),
+                index_value_raw=_raw_text(item.get("indexValue")),
+                total_prop_buy_value_raw=_raw_text(item.get("totalPropBuyValue")),
+                total_prop_sell_value_raw=_raw_text(item.get("totalPropSellValue")),
+                total_buy_foreign_raw=_raw_text(item.get("totalBuyForeign")),
+                total_buy_foreign_value_raw=_raw_text(item.get("totalBuyForeignValue")),
+                total_sell_foreign_raw=_raw_text(item.get("totalSellForeign")),
+                total_sell_foreign_value_raw=_raw_text(item.get("totalSellForeignValue")),
+                net_purchases_foreign_volume_raw=_raw_text(item.get("netPurchasesForeignVolume")),
+                net_purchases_foreign_value_raw=_raw_text(item.get("netPurchasesForeignValue")),
             )
             for item in data
         ]
@@ -360,13 +434,26 @@ class SecuritiesInfoRequest:
 class SecuritiesInfo:
     """Securities information.
 
+    .. deprecated:: 3.4.2
+        ``index`` is deprecated: the ``securitiesInfo`` response has no index field, so the
+        server never sends it and it is always ``None``. The field is kept (removing it
+        would be a breaking change) and reading it raises no warning.
+
     Attributes:
         symbol: Ticker symbol.
         board: Exchange board: a ``Board``, or the raw string for an unknown board.
-        index: Index code, e.g. ``"VN30"``.
+        index: Deprecated. The server does not send this field, so it is always ``None``
+            (the ``index`` filter of the request is not echoed back).
         lot_size: Trading lot size.
         listed_shares: Number of listed shares.
         stock_type: Security type code.
+        <field>_raw: For each of ``cw_exercise_price``, ``cw_execution_ratio``, ``i_index``,
+            ``i_nav``, ``open_interest`` and ``settlement_price``, the server's exact text
+            (``""`` when absent or empty). ``lot_size`` and ``listed_shares`` have no ``_raw``.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     symbol: str
@@ -389,6 +476,12 @@ class SecuritiesInfo:
     open_interest: float | None = None
     settlement_price: float | None = None
     stock_type: str | None = None
+    cw_exercise_price_raw: str = ""
+    cw_execution_ratio_raw: str = ""
+    i_index_raw: str = ""
+    i_nav_raw: str = ""
+    open_interest_raw: str = ""
+    settlement_price_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[SecuritiesInfo]:
@@ -422,6 +515,12 @@ class SecuritiesInfo:
                 open_interest=to_opt_float(item.get("openInterest")),
                 settlement_price=to_opt_float(item.get("settlementPrice")),
                 stock_type=_blank_to_none(item.get("stockType")),
+                cw_exercise_price_raw=_raw_text(item.get("cwExercisePrice")),
+                cw_execution_ratio_raw=_raw_text(item.get("cwExecutionRatio")),
+                i_index_raw=_raw_text(item.get("iIndex")),
+                i_nav_raw=_raw_text(item.get("iNav")),
+                open_interest_raw=_raw_text(item.get("openInterest")),
+                settlement_price_raw=_raw_text(item.get("settlementPrice")),
             )
             for item in data
         ]
@@ -619,6 +718,13 @@ class SecuritiesSummaryRequest:
 class SecuritiesSummary:
     """Securities summary information.
 
+    .. deprecated:: 3.4.2
+        ``ceiling``, ``floor`` and ``ref_price`` are deprecated: the ``securitiesSummary``
+        response has no such fields, so the server never sends them and they are always
+        ``None``. Use ``get_master_data()`` for the ceiling, floor and reference price. The
+        fields are kept (removing them would be a breaking change) and reading them raises
+        no warning.
+
     Attributes:
         symbol: Ticker symbol.
         trading_date: Trading date as the server formats it (varies by endpoint; see
@@ -627,9 +733,20 @@ class SecuritiesSummary:
         high_price: Highest price.
         low_price: Lowest price.
         close_price: Closing/last price.
-        ceiling: Not sent by ``securitiesSummary`` (stays 0); use ``get_master_data()``.
-        floor: Not sent by ``securitiesSummary`` (stays 0); use ``get_master_data()``.
-        ref_price: Not sent by ``securitiesSummary`` (stays 0); use ``get_master_data()``.
+        ceiling: Deprecated. The server does not send it, so it is always ``None``; use
+            ``get_master_data()``.
+        floor: Deprecated. The server does not send it, so it is always ``None``; use
+            ``get_master_data()``.
+        ref_price: Deprecated. The server does not send it, so it is always ``None``; use
+            ``get_master_data()``.
+        <field>_raw: For each of the 15 decimal fields (``price_change``, ``open_price``,
+            ``average_price``, ``total_match_value``, ``open_interest`` ...), the server's exact
+            text (``""`` when absent). Integer counters (``total_match``, ``total_buy`` ...)
+            have no ``_raw``; ``ceiling``, ``floor`` and ``ref_price`` have none either.
+
+    The numeric fields above are floats/ints and therefore approximate; each ``*_raw`` field
+    holds the server's exact decimal text for the same value (``""`` when the server sent
+    nothing for it). Use ``*_raw`` when exactness matters (for example ``Decimal(x_raw)``).
     """
 
     symbol: str
@@ -660,6 +777,21 @@ class SecuritiesSummary:
     ceiling: float | None = None
     floor: float | None = None
     ref_price: float | None = None
+    price_change_raw: str = ""
+    price_change_percent_raw: str = ""
+    open_price_raw: str = ""
+    high_price_raw: str = ""
+    low_price_raw: str = ""
+    close_price_raw: str = ""
+    average_price_raw: str = ""
+    total_match_value_raw: str = ""
+    total_trade_buy_raw: str = ""
+    total_trade_sell_raw: str = ""
+    total_foreign_buy_value_raw: str = ""
+    total_foreign_sell_value_raw: str = ""
+    total_deal_value_raw: str = ""
+    open_interest_raw: str = ""
+    settlement_price_raw: str = ""
 
     @classmethod
     def from_list(cls, data: list[dict]) -> list[SecuritiesSummary]:
@@ -700,6 +832,21 @@ class SecuritiesSummary:
                 ceiling=to_opt_float(item.get("ceiling")),
                 floor=to_opt_float(item.get("floor")),
                 ref_price=to_opt_float(item.get("refPrice")),
+                price_change_raw=_raw_text(item.get("priceChange")),
+                price_change_percent_raw=_raw_text(item.get("priceChangePercentage")),
+                open_price_raw=_raw_text(item.get("open")),
+                high_price_raw=_raw_text(item.get("high")),
+                low_price_raw=_raw_text(item.get("low")),
+                close_price_raw=_raw_text(item.get("close")),
+                average_price_raw=_raw_text(item.get("average")),
+                total_match_value_raw=_raw_text(item.get("totalMatchValue")),
+                total_trade_buy_raw=_raw_text(item.get("totalTradeBuy")),
+                total_trade_sell_raw=_raw_text(item.get("totalTradeSell")),
+                total_foreign_buy_value_raw=_raw_text(item.get("totalForeignBuyValue")),
+                total_foreign_sell_value_raw=_raw_text(item.get("totalForeignSellValue")),
+                total_deal_value_raw=_raw_text(item.get("totalDealValue")),
+                open_interest_raw=_raw_text(item.get("openInterest")),
+                settlement_price_raw=_raw_text(item.get("settlementPrice")),
             )
             for item in data
         ]

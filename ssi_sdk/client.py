@@ -152,7 +152,8 @@ class AsyncAuth:
         Raises:
             AuthenticationError: If no refresh token is available.
             ReauthenticationRequired: If the refresh token expired or the server rejected it
-                (401101/401103); the stored token is cleared and a new OTP is required.
+                (any code in ``REFRESH_REAUTH_CODES``: 401101-401104, 401106-401108); the
+                stored token is cleared and a new OTP is required.
             APIError: If the request fails or the response is invalid.
         """
         return await self.token_manager.refresh()
@@ -363,7 +364,8 @@ class Auth:
         Raises:
             AuthenticationError: If no refresh token is available.
             ReauthenticationRequired: If the refresh token expired or the server rejected it
-                (401101/401103); the stored token is cleared and a new OTP is required.
+                (any code in ``REFRESH_REAUTH_CODES``: 401101-401104, 401106-401108); the
+                stored token is cleared and a new OTP is required.
             APIError: If the request fails or the response is invalid.
         """
         return self.token_manager.refresh()

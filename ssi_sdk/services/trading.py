@@ -211,8 +211,8 @@ def _build_max_buy_sell(account_no: str, symbol: str, price: PriceLike | None) -
 def _check_batch(
     orders: Sequence[Mapping[str, Any]], limit: int = MAX_BATCH_ORDERS
 ) -> list[Mapping[str, Any]]:
-    """A batch holds 1..``limit`` orders (``Config.max_batch_orders``, the server's default is
-    20); the server rejects bigger ones, so fail early."""
+    """A batch holds 1..``limit`` orders (``Config.max_batch_orders``, SDK default 20); the
+    server rejects bigger ones (its limit is ``MaxBatchOrderCount``), so fail early."""
     if not orders:
         raise ValidationError("a batch needs at least one order")
     if len(orders) > limit:
@@ -285,16 +285,18 @@ def _build_fco_list(
 ) -> dict:
     """Validate inputs and build the FCO list request payload.
 
-    ``from``/``to`` are ``YYYY/MM/DD HH:MM:SS`` (a bare ``YYYY/MM/DD`` is accepted too) and
-    ``from <= to``.
+    ``from``/``to`` are DATES only, ``YYYY/MM/DD`` (the server answers a value with a time of
+    day with 400213), and ``from <= to``. A value with a time raises ``ValidationError`` before
+    anything is sent; the time is never cut silently. ``None`` means no filter. Shared by the REST
+    and the WebSocket ``fco.list``. Creating an FCO still needs ``YYYY/MM/DD HH:MM:SS``.
     """
     require_non_empty(account_no, "accountNo")
     if from_date is not None and to_date is not None:
-        require_date_range(from_date, to_date, allow_time=True)
+        require_date_range(from_date, to_date)
     else:
         for name, value in (("from", from_date), ("to", to_date)):
             if value is not None:
-                parse_date_arg(value, name, allow_time=True)
+                parse_date_arg(value, name)
     return FCOListRequest(
         account_no=account_no,
         fco_id=fco_id,
@@ -738,7 +740,8 @@ class AsyncTradingService:
     async def place_batch_orders(self, orders: list[BatchPlaceOrderItem]) -> BatchOrderResponse:
         """Place a batch of orders in one signed request (``POST /order/batch``).
 
-        At most ``Config.max_batch_orders`` orders (the server's default is 20).
+        At most ``Config.max_batch_orders`` orders (SDK default 20; the server's own limit is
+        configurable and may differ).
 
         All orders are validated first and the server accepts or rejects the batch as a whole.
         ``batchRequestId`` is random and ``batchRequestTime`` is the current time; the request
@@ -768,7 +771,8 @@ class AsyncTradingService:
     async def cancel_batch_orders(self, orders: list[BatchCancelOrderItem]) -> BatchOrderResponse:
         """Cancel a batch of orders in one signed request (``DELETE /order/batch``).
 
-        At most ``Config.max_batch_orders`` orders (the server's default is 20).
+        At most ``Config.max_batch_orders`` orders (SDK default 20; the server's own limit is
+        configurable and may differ).
 
         Args:
             orders: One dict per order: ``account_no`` and exactly one of ``order_id`` /
@@ -983,8 +987,8 @@ class AsyncTradingService:
         Args:
             account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
                         ``8``).
-            from_date: Start of the date filter, ``"YYYY/MM/DD HH:MM:SS"`` (a bare date is
-                       accepted).
+            from_date: Start of the date filter, a date only: ``"YYYY/MM/DD"``. A value with a
+                       time of day raises ``ValidationError`` (nothing is sent).
             to_date: End of the date filter, same format; must not precede ``from_date``.
             page_index: 1-based page number (server default 1).
             page_size: Rows per page (server default 10).
@@ -1935,7 +1939,8 @@ class TradingService:
     def place_batch_orders(self, orders: list[BatchPlaceOrderItem]) -> BatchOrderResponse:
         """Place a batch of orders in one signed request (``POST /order/batch``).
 
-        At most ``Config.max_batch_orders`` orders (the server's default is 20).
+        At most ``Config.max_batch_orders`` orders (SDK default 20; the server's own limit is
+        configurable and may differ).
 
         All orders are validated first and the server accepts or rejects the batch as a whole.
         ``batchRequestId`` is random and ``batchRequestTime`` is the current time; the request
@@ -1965,7 +1970,8 @@ class TradingService:
     def cancel_batch_orders(self, orders: list[BatchCancelOrderItem]) -> BatchOrderResponse:
         """Cancel a batch of orders in one signed request (``DELETE /order/batch``).
 
-        At most ``Config.max_batch_orders`` orders (the server's default is 20).
+        At most ``Config.max_batch_orders`` orders (SDK default 20; the server's own limit is
+        configurable and may differ).
 
         Args:
             orders: One dict per order: ``account_no`` and exactly one of ``order_id`` /
@@ -2194,8 +2200,8 @@ class TradingService:
         Args:
             account_no: Trading account number, e.g. ``"1234561"`` (derivative accounts end in
                         ``8``).
-            from_date: Start of the date filter, ``"YYYY/MM/DD HH:MM:SS"`` (a bare date is
-                       accepted).
+            from_date: Start of the date filter, a date only: ``"YYYY/MM/DD"``. A value with a
+                       time of day raises ``ValidationError`` (nothing is sent).
             to_date: End of the date filter, same format; must not precede ``from_date``.
             page_index: 1-based page number (server default 1).
             page_size: Rows per page (server default 10).

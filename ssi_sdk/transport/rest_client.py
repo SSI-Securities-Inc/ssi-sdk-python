@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import random
+import time
 from typing import Any
 
 import httpx
@@ -11,6 +14,7 @@ from ssi_sdk.config import Config
 from ssi_sdk.constant import (
     AUTH_SCHEME_BEARER,
     CONTENT_TYPE_JSON,
+    DEFAULT_MAX_GET_RETRIES,
     DEFAULT_USER_AGENT,
     HEADER_ACCEPT,
     HEADER_AUTHORIZATION,
@@ -33,15 +37,19 @@ from ssi_sdk.exceptions import (
     APIError,
     AuthenticationError,
     DuplicateRequestError,
+    ForbiddenError,
     RateLimitError,
     SmartOTPPendingError,
     SmartOTPRejectedError,
     SSIError,
 )
+from ssi_sdk.transport.get_retry import RetryBudget, run_get_async, run_get_sync
 from ssi_sdk.utils.redact import redact
 from ssi_sdk.utils.retry import RateLimiter, retry_async, retry_sync
 
 logger = logging.getLogger("ssi_sdk.transport.rest")
+
+HEADER_ACCEPT_LANGUAGE = "Accept-Language"
 
 
 def _json_or_none(response: httpx.Response) -> Any:
@@ -119,6 +127,8 @@ def _error_for(response: httpx.Response, body: Any) -> SSIError:
     if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
         if code in SMART_OTP_TERMINAL_CODES:
             return SmartOTPRejectedError(message, shown_code, **kwargs)
+        if status == HTTPStatus.FORBIDDEN:
+            return ForbiddenError(message, shown_code, **kwargs)
         return AuthenticationError(message, shown_code, **kwargs)
     if status == HTTP_STATUS_CONFLICT:
         return DuplicateRequestError(message, shown_code, **kwargs)
@@ -135,7 +145,8 @@ def _handle_response(response: httpx.Response) -> Any:
         The parsed body. An empty result is ``{"code": 204, ...}`` (see ``is_no_content``).
     Raises:
         SmartOTPPendingError: HTTP 202 carrying code 401114.
-        AuthenticationError / RateLimitError / DuplicateRequestError / APIError: non-2xx
+        AuthenticationError (ForbiddenError for HTTP 403) / RateLimitError /
+        DuplicateRequestError / APIError: non-2xx
             status, or a 2xx body whose ``code`` is neither 200 nor 204.
     """
     status = response.status_code
@@ -186,7 +197,7 @@ def _rate_wait(error: RateLimitError, attempt: int) -> float | None:
     wait_ms = (
         error.retry_after_ms
         if error.retry_after_ms
-        else RATE_LIMIT_DEFAULT_WAIT_MS * (2**attempt)
+        else RATE_LIMIT_DEFAULT_WAIT_MS * (2 ** min(max(attempt, 0), 30))
     )
     return wait_ms / 1000 if wait_ms <= RATE_LIMIT_MAX_WAIT_MS else None
 
@@ -210,6 +221,18 @@ def _should_retry(method: str, retry: bool | None) -> bool:
     return method.upper() == "GET" if retry is None else retry
 
 
+def _get_budget(config: Config, method: str, replayable: bool) -> RetryBudget | None:
+    """The retry budget of a GET (decided by the real HTTP method), else None.
+
+    None for every other verb: POST/PUT/DELETE/PATCH never get the 5xx/connection retry.
+    """
+    if not replayable or method.upper() != "GET":
+        return None
+    return RetryBudget(
+        getattr(config, "max_get_retries", DEFAULT_MAX_GET_RETRIES), config.max_retries
+    )
+
+
 class AsyncRestClient:
     """Async HTTP client for SSI REST API."""
 
@@ -225,11 +248,18 @@ class AsyncRestClient:
         self._rate_limiter = RateLimiter(config.rate_limit_per_second)
         self.rate_limit: dict[str, int | None] = {}  # last X-RateLimit-Limit / -Remaining seen
         self._client: httpx.AsyncClient | None = None
+        # Internal test hooks: how a GET retry waits, its jitter and the clock for Retry-After.
+        self._async_sleep = asyncio.sleep
+        self._jitter = random.random
+        self._now = None
         self._headers: dict = {
             HEADER_CONTENT_TYPE: CONTENT_TYPE_JSON,
             HEADER_ACCEPT: CONTENT_TYPE_JSON,
             HEADER_USER_AGENT: config.user_agent or DEFAULT_USER_AGENT,
         }
+        language = getattr(config, "accept_language", None)
+        if language:  # opt-in; Config already validated it as one language tag
+            self._headers[HEADER_ACCEPT_LANGUAGE] = language
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Return the cached HTTP client, lazily creating it if needed."""
@@ -296,9 +326,12 @@ class AsyncRestClient:
             data: Optional form-encoded data to send as the request body.
             content: Optional raw request body (e.g. signed orders).
             headers: Optional extra headers merged into the request.
-            retry: Retry on timeout with backoff. Defaults to True for GET and False for
-                every other verb: a timed-out POST/PUT/DELETE may already have been
-                processed (an order, an OTP), so replaying it is not safe.
+            retry: Retry transient failures. Defaults to True for GET and False for every other
+                verb: a timed-out POST/PUT/DELETE may already have been processed (an order, an
+                OTP), so replaying it is not safe. A GET is retried up to
+                ``Config.max_get_retries`` times (default 3) on HTTP 502/503/504, connection
+                errors and timeouts; ``retry=False`` turns that off for the call. Forcing
+                ``retry=True`` on another verb replays timeouts only, as before.
         Returns:
             The parsed JSON response body as a dict.
         Raises:
@@ -308,6 +341,7 @@ class AsyncRestClient:
         """
         url = _route(self._config, path)
         replayable = _should_retry(method, retry)
+        budget = _get_budget(self._config, method, replayable)
 
         async def _do_request() -> dict[str, Any]:
             client = await self._get_client()
@@ -329,10 +363,20 @@ class AsyncRestClient:
             try:
                 if not replayable:
                     return await _do_request()
-                return await retry_async(
+                if budget is None:  # a verb other than GET, retry forced: timeouts only
+                    return await retry_async(
+                        _do_request,
+                        max_retries=self._config.max_retries,
+                        delay_ms=self._config.retry_delay_ms,
+                    )
+                return await run_get_async(
                     _do_request,
-                    max_retries=self._config.max_retries,
-                    delay_ms=self._config.retry_delay_ms,
+                    budget,
+                    retry_delay_ms=self._config.retry_delay_ms,
+                    sleep=self._async_sleep,
+                    jitter=self._jitter,
+                    acquire=self._rate_limiter.async_acquire,
+                    now=self._now,
                 )
             except RateLimitError as exc:
                 wait = _rate_wait(exc, attempt)
@@ -424,11 +468,18 @@ class RestClient:
         self._rate_limiter = RateLimiter(config.rate_limit_per_second)
         self.rate_limit: dict[str, int | None] = {}  # last X-RateLimit-Limit / -Remaining seen
         self._client: httpx.Client | None = None
+        # Internal test hooks: how a GET retry waits, its jitter and the clock for Retry-After.
+        self._sleep = time.sleep
+        self._jitter = random.random
+        self._now = None
         self._headers: dict = {
             HEADER_CONTENT_TYPE: CONTENT_TYPE_JSON,
             HEADER_ACCEPT: CONTENT_TYPE_JSON,
             HEADER_USER_AGENT: config.user_agent or DEFAULT_USER_AGENT,
         }
+        language = getattr(config, "accept_language", None)
+        if language:  # opt-in; Config already validated it as one language tag
+            self._headers[HEADER_ACCEPT_LANGUAGE] = language
 
     def _get_client(self) -> httpx.Client:
         """Return the cached HTTP client, lazily creating it if needed."""
@@ -495,9 +546,12 @@ class RestClient:
             data: Optional form-encoded data to send as the request body.
             content: Optional raw request body (e.g. signed orders).
             headers: Optional extra headers merged into the request.
-            retry: Retry on timeout with backoff. Defaults to True for GET and False for
-                every other verb: a timed-out POST/PUT/DELETE may already have been
-                processed (an order, an OTP), so replaying it is not safe.
+            retry: Retry transient failures. Defaults to True for GET and False for every other
+                verb: a timed-out POST/PUT/DELETE may already have been processed (an order, an
+                OTP), so replaying it is not safe. A GET is retried up to
+                ``Config.max_get_retries`` times (default 3) on HTTP 502/503/504, connection
+                errors and timeouts; ``retry=False`` turns that off for the call. Forcing
+                ``retry=True`` on another verb replays timeouts only, as before.
         Returns:
             The parsed JSON response body as a dict.
         Raises:
@@ -507,6 +561,7 @@ class RestClient:
         """
         url = _route(self._config, path)
         replayable = _should_retry(method, retry)
+        budget = _get_budget(self._config, method, replayable)
         logger.debug("[%s] %s", method, path)
 
         def _do_request() -> dict[str, Any]:
@@ -529,10 +584,20 @@ class RestClient:
             try:
                 if not replayable:
                     return _do_request()
-                return retry_sync(
+                if budget is None:  # a verb other than GET, retry forced: timeouts only
+                    return retry_sync(
+                        _do_request,
+                        max_retries=self._config.max_retries,
+                        delay_ms=self._config.retry_delay_ms,
+                    )
+                return run_get_sync(
                     _do_request,
-                    max_retries=self._config.max_retries,
-                    delay_ms=self._config.retry_delay_ms,
+                    budget,
+                    retry_delay_ms=self._config.retry_delay_ms,
+                    sleep=self._sleep,
+                    jitter=self._jitter,
+                    acquire=self._rate_limiter.acquire,
+                    now=self._now,
                 )
             except RateLimitError as exc:
                 wait = _rate_wait(exc, attempt)
