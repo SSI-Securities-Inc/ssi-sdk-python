@@ -14,7 +14,8 @@ This release changes some **default behaviour** (see "Changed", marked **DEFAULT
 parsers fail closed. Everything else is additive or a fix. Nothing was run against the live server.
 
 ### Upgrade notes (from 3.3.2)
-No public name, parameter or exception was removed or renamed, and every new parameter is optional and last, so code written for
+Two public names were removed, `download_ohlc_1minute` and `download_ohlc_1day` (they only ever raised `NotImplementedError`; see Removed): a call now
+raises `AttributeError`. Nothing else was removed or renamed, and every new parameter is optional and last, so other code written for
 3.3.2 still imports and runs. These behaviour changes can still break it; check your code before upgrading (details below):
 - Data API (`get_ohlc_*`, `get_securities_summary*`, `get_master_data*`, `get_corporate_actions*`, index and board methods): a body with
   an error `code` now raises `APIError` instead of giving `[]` or the rows. Do not read an empty list as "error".
@@ -144,6 +145,47 @@ if ack.partial:
   fields are unchanged and approximate; use `Decimal(x_raw)` when you need exact decimals. There is no `_raw` for the integer count
   fields, `MasterData`, or `SecuritiesSummary.ceiling` / `floor` / `ref_price`. A JSON number the server wrote with more digits than a
   `float` holds is already rounded by `json.loads`, so use the text values.
+- **OHLC file download (Parquet): four new methods** on `MarketDataService` and `AsyncMarketDataService` (async: `await`):
+  `download_ohlc_by_date(symbol, timeframe, date, dest_dir, *, overwrite=False, limits=None)`,
+  `download_ohlc_by_range(symbol, timeframe, from_date, to_date, dest_dir, *, overwrite=False, limits=None)`,
+  `download_ohlc_by_year(symbol, timeframe, year, dest_dir, *, overwrite=False, limits=None)` and
+  `download_ohlc_daily_history(symbol, dest_dir, *, overwrite=False, limits=None)`. The SDK asks the server for the file links
+  (`GET data/file`), then downloads each file (`GET data/download`) one after the other, and returns `list[OHLCFile]`.
+  - `timeframe` is `1m` or `15m` for the first three methods; `1d` is refused and is served by `download_ohlc_daily_history` (the whole
+    history in one file `<SYMBOL>.parquet`). `date` / `to_date` / `year` in the future are refused; the current year is cut at today (UTC+7).
+  - Files are returned whole: weekly for 1m, monthly for 15m, so a file can hold days outside the range you asked for. The SDK does not read
+    Parquet; filter the files yourself. No data gives `[]`.
+  - `overwrite=False` (default) keeps a file already on disk, including the current week / month, which may then lack the newest data; use
+    `overwrite=True` to refresh. The first failure stops the call and nothing partial is returned; finished files stay, and a rerun with
+    `overwrite=False` continues. Files are written through a `.part` file (a killed process can leave one) with mode `0600` (effective on Unix).
+  - **`OHLCFile`** (`ssi_sdk.models`): `path`, `symbol`, `timeframe`, `period_start`, `period_end`, `size_bytes`, `already_existed`. It holds no
+    download link and no token.
+  - **`DownloadLimits`** (`ssi_sdk.models`), passed as `limits=` per call or set as `download_limits` on the service: `max_file_bytes` (2 GiB),
+    `max_requests` (60) and `file_deadline_s` (1800 s for the whole file, all tries together; when it runs out the call fails and is not retried).
+    `max_attempts` and `chunk_size` are internal.
+  - **`Config.download_hosts`** (default `()`): hosts besides the `api_url` host that a download link may use, needed only when the file server is
+    on another host. Entries are `host` or `host:port` (ASCII, at most 16); an IP literal is accepted only when listed. A bad value raises
+    `ValidationError` when the `Config` is built or assigned, without echoing it.
+  - Security: the link carries a one-time token, so it is never logged, printed or returned. The access token is sent only to an https link on the
+    `api_url` host or a `download_hosts` host (an http link only when `api_url` itself is http, for local testing); other links raise `APIError`. Redirects are not followed. A TLS error is not retried. Errors:
+    `ValidationError` for bad input or a local destination problem, `APIError` for network, server, link and deadline errors; server codes
+    403214 (one new link, then `ForbiddenError`), 429212 (wait, same link), 404214 (no retry) and 503207 (new link, retry) are handled as described
+    in `README.md` section 3.1b.
+  - **Not checked against the live server.**
+- **DEBUG log of REST calls.** With `log_level="DEBUG"`, every REST call writes one request line and one response line to the `ssi_sdk`
+  logger (method, path, masked query, headers, masked body, status, time in ms and size; a request or trace id shows only inside the headers, when
+  the server sends one). Secrets are masked before the text reaches any logger: `Authorization` shows `Bearer [redacted]`; passwords, API keys and secrets,
+  tokens, OTP / PIN, signatures, cookies, `clientId`, `deviceId`, `username`, `dataLink`, `transactionId` and `accountName` are hidden; account numbers keep their last 3
+  characters (`***789`); the body of an authentication call is never shown; `code` is hidden only in the request body of trading calls;
+  business data (prices, volumes, symbols, balances, order ids) is not masked. A field that cannot be masked shows
+  `[redacted: unable to log body]` (fail closed); text is cut at 4096 bytes after masking. A multi-request OHLC download prints every
+  request, tagged `[seg i/N]`, `[file k/M]` and `try=k`; the file download step prints metadata only (no content, link or file name).
+  At any other level nothing extra is printed and no masking work is done. **DEBUG logs contain business data such as order contents and
+  balances even though secrets are masked; do not enable DEBUG in production, and treat DEBUG logs as sensitive.** The masking is by
+  pattern and has known limits (see `AGENT.md` section 2.4).
+- `X-Signature` and every header whose name contains key, token, secret, signature or session are now hidden in the DEBUG logs of `httpx`
+  and `httpcore`; the account and identity values of a
+  URL query are hidden there too.
 
 ### Changed
 - **DEFAULT CHANGE: REST GET requests are retried by default (sync `RestClient` and `AsyncRestClient`).** A GET is now retried up to
@@ -236,6 +278,12 @@ if ack.partial:
   only 401101 and 401103.
 - `FCOInfo.client_id` and `FCOOrderUpdateMessage.username` use `repr=False`: they identify a person and no longer show in `repr()` /
   `str()`. The values are still readable as attributes, and `dataclasses.asdict()` / `vars()` still contain them.
+- **Security: an error of the OHLC file listing step (`GET data/file`) carries less of what the server sent.** `response_body` is now only
+  `{"code": ..., "msg": ...}` (or `None`), with `msg` cleaned (`token=...`, `Bearer ...` and links hidden, control characters replaced by
+  a space, cut at 200 characters); the server `code` is kept only when it matches `[0-9A-Za-z_-]{1,16}` (this holds for `error.code` and `response_body`; `str(error)` is cleaned only of `token=...`, `Bearer ...`, links and control characters, so it can still show the raw server `code`); `error.headers` keeps only
+  `retry-after` (lower case); `__cause__` and `__context__` are cleared; a body nested too deep to parse (`RecursionError`) gives an
+  `APIError` with the fixed message "The file listing could not be read". Do not rely on other fields of `response_body` or on other
+  headers of such an error.
 
 ### Fixed
 - Bare HTTP 204 (the client sees `{}`), `{"data": null}` and `{"data": [...]}` from `get_indexes`, `get_index_summary*` and
@@ -269,6 +317,10 @@ if ack.partial:
   lead right after a refresh made the client refresh the token and reconnect in a tight loop. The first proactive refresh after
   `connect()` and a normal expiry are not delayed, `disconnect()` stops the wait, and 401/403 and 429 handling is unchanged.
 
+### Removed
+- **`download_ohlc_1minute` and `download_ohlc_1day`** (sync and async). They were never implemented: they always raised `NotImplementedError`.
+  They are gone, with no alias, so a call now raises `AttributeError`. Use the four `download_ohlc_*` methods listed under Added.
+
 ### Deprecated
 - `SecuritiesInfo.index` and `SecuritiesSummary.ceiling` / `floor` / `ref_price`: documented as deprecated. The server never sends them, so they
   are always `None`; read the ceiling, floor and reference price with `get_master_data()`. Not removed (removal waits for a major version); reading
@@ -276,8 +328,9 @@ if ack.partial:
 
 ### Documentation
 - `README.md`, `AGENT.md` and `API_METHODS.md` were updated for everything above. The "server has no `data/file`" sentences were wrong: the server
-  has `GET data/file` and `GET data/download`. The SDK does not support them yet: `download_ohlc_1minute` and `download_ohlc_1day` still raise
-  `NotImplementedError`.
+  has `GET data/file` and `GET data/download`. The SDK now supports them through the four `download_ohlc_*` methods listed under Added
+  (`download_ohlc_by_date`, `download_ohlc_by_range`, `download_ohlc_by_year`, `download_ohlc_daily_history`); the old `download_ohlc_1minute` and
+  `download_ohlc_1day` were removed (see Removed).
 - Batch limit: `Config.max_batch_orders` defaults to 20, which is the SDK's own choice. The server's `MaxBatchOrderCount` has a code default of 50 and
   is set per environment; the production value is not confirmed. Docstrings and comments that said "the server's default is 20" were corrected; the
   value 20 is unchanged. Set `Config(max_batch_orders=...)` to match your environment.
@@ -304,6 +357,8 @@ if ack.partial:
   `SIGNATURE_INVALID`).
 
 ### Known limitations
+- The OHLC file download has not been checked against the live server. The Parquet schema (including the time column) comes from the data
+  provider; the SDK does not read the files.
 - Four pairs of error codes share one value (see Notes), and the six new codes may mean something else on another API: branch on the number and the API.
 - `Config.max_batch_orders` (20) is lower than the server's code default (50). The SDK default was not changed: raising a limit on the order path is for the
   person who owns the limit to decide, and the production server value is not confirmed.
@@ -557,5 +612,5 @@ Token `expiresAt` stays epoch seconds, as the server sends it.
   annotated as returning `FCOPlaceResponse`; `_build_fco_params` was a no-op.
 
 ### Not implemented (by design, pending decisions)
-- Bulk OHLC download (`download_ohlc_*`: the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server does have `GET data/file` and `GET data/download`; the SDK still does not support them and `download_ohlc_*` still raise `NotImplementedError`.)
+- Bulk OHLC download (`download_ohlc_*`: the server has no `data/file` endpoint yet). (Superseded in 3.4.2: the server does have `GET data/file` and `GET data/download`; the SDK now supports them through four download methods, `download_ohlc_by_date`, `download_ohlc_by_range`, `download_ohlc_by_year` and `download_ohlc_daily_history`; the old `download_ohlc_1minute` and `download_ohlc_1day` were removed. See 3.4.2 Added and Removed.)
 - Batch order REST and `fcoEvent` streaming. (Superseded in 3.4.2: this line was already out of date. Batch order REST (`place_batch_orders` / `cancel_batch_orders`) exists since 3.3.0 (see the 3.3.0 notes) and 3.4.2 adds the Trading WebSocket batch methods; `StreamingType.FCO_ORDER` (`"fcoEvent"`, import from `ssi_sdk.enums`) exists. See 3.4.2 Added.)

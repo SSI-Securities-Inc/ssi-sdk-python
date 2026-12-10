@@ -1,6 +1,6 @@
 # AGENT.md - Integration Guide for AI Coding Assistants: ssi-sdk (Python) 3.4.2
 
-This guide is for AI coding assistants and for people who write code against the Python package `ssi-sdk` 3.4.2 (import name `ssi_sdk`). It is meant to be complete enough that you never have to guess a name, a default or a behaviour. Every name in backticks exists in the SDK source (folder `ssi_sdk/`), except standard Python, `httpx` and HTTP names (for example `asyncio`, `Decimal`, `httpx.TimeoutException`, `NotImplementedError`), which are marked as standard where it matters.
+This guide is for AI coding assistants and for people who write code against the Python package `ssi-sdk` 3.4.2 (import name `ssi_sdk`). It is meant to be complete enough that you never have to guess a name, a default or a behaviour. Every name in backticks exists in the SDK source (folder `ssi_sdk/`), except standard Python, `httpx` and HTTP names (for example `asyncio`, `Decimal`, `httpx.TimeoutException`, `AttributeError`), which are marked as standard where it matters.
 
 Source of truth: the code in folder `ssi_sdk/`. If this guide and the code ever disagree, the code wins. Statements about the server come from the SDK code, its docstrings and `CHANGELOG.md`; nothing here was checked against the live server.
 
@@ -91,7 +91,8 @@ Facade clients   Auth / Data / Trading / Stream (+ Async* twins), trading_ws()  
 | `otp_poll_max_wait_ms` | `int` | `60000` | Smart OTP total polling time (max polls = this / interval) |
 | `user_agent` | `str | None` | `None` | `User-Agent` of HTTP requests, order payloads and the trading WebSocket upgrade. `None` keeps a browser-like default (the gateway firewall refuses bare library agents) |
 | `proxy` | `str | None` | `None` | HTTP proxy URL (shown without credentials in `repr`) |
-| `log_level` | `str` | `"INFO"` | level of the `ssi_sdk` logger |
+| `log_level` | `str` | `"INFO"` | level of the `ssi_sdk` logger. `"DEBUG"` also prints one line per REST request and one per response, with secrets masked (see 2.4); do not enable it in production |
+| `download_hosts` | `tuple[str, ...]` (a `list` or `tuple` is accepted) | `()` | hosts besides the `api_url` host that an OHLC file download link may point at (see 4.1a); needed only when the file server is on another host. Each entry is `host` or `host:port`, ASCII, no scheme, path or user info, at most 16; an IP literal is accepted only when listed. The access token is sent to these hosts. A bad value raises `ValidationError` at once, without echoing it |
 
 Properties: `Config.trading_api_url` (str), `Config.trading_ws_url` (str). `repr(config)` hides `api_secret` and `private_key` and masks `api_key`.
 
@@ -139,6 +140,44 @@ The URL comes from `Config.trading_ws_url`; everything else is an optional keywo
 `connect_fn`, `clock`, `sleep_fn` exist for tests only.
 
 ---
+
+### 2.4 DEBUG log of REST calls
+
+- Turn it on with `Config(log_level="DEBUG")`. At any other level (the default is `"INFO"`) nothing extra is printed and no masking work is done. The lines go to the `ssi_sdk` logger (to stdout with the default setup).
+- **Warning:** DEBUG logs contain business data such as order contents and balances even though secrets are masked; do not enable DEBUG in production, and treat DEBUG logs as sensitive.
+- Each REST call writes one request line and one response line. Fields: method, path (no query), `query` (masked), `headers`, `body` (masked), `status`, `ms` (elapsed time) and `size` (bytes). Headers: a value is shown only for an allowlist (`Accept`, `Accept-Encoding`, `Accept-Language`, `Cache-Control`, `Content-Encoding`, `Content-Length`, `Content-Type`, `Date`, `Retry-After`, `User-Agent`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and the id headers `Request-Id`, `X-Request-Id`, `X-Correlation-Id`, `Trace-Id`, `X-Trace-Id`, `traceparent`, `X-Amzn-RequestId`, `X-Amzn-Trace-Id`); any other header shows its name and `[redacted]`; `Authorization` shows `Bearer [redacted]`. A request or trace id is not a field of its own: it shows only inside `headers`, when the server sends one of the id headers above. `body` is `-` when empty, `[binary N bytes]` for a binary body, `[stream]` for a streamed one. A call that gets no answer writes `<-- METHOD path error=<ExceptionType> ms=<n>` instead. Example (made-up values; headers shortened):
+
+```
+--> POST /api/v3/trading/order query=- headers={"Accept":"application/json","Authorization":"Bearer [redacted]","Content-Type":"application/json"} body={"accountNo":"***789","symbol":"VNM","price":25500,"volume":100,"code":"[redacted]"} size=86
+<-- POST /api/v3/trading/order status=200 ms=41 size=87 headers={"Content-Length":"87","Content-Type":"application/json","X-Request-Id":"req-0001"} body={"orderId":"1234","accountNo":"***789","price":25500,"volume":100,"symbol":"VNM"}
+```
+
+- OHLC download (4.1a) makes several requests and prints each one. The tags: `[seg i/N]` = listing request `i` of `N` (a 1m range needs several), `[file k/M]` = file `k` of the `M` files of that listing request that the SDK handles (a file an earlier listing request already returned is dropped, so `M` can be lower than the number of `dataLink` in the listing response), `try=k` = the `k`-th try (shown from 2, and it also counts the request for a new link). The listing step (`GET data/file`) prints the full masked lines; `dataLink` is hidden entirely. The download step (`GET data/download`) prints metadata only: no file content, no link, no file name:
+
+```
+<-- [seg 1/2] GET /api/v3/data/file status=200 ms=120 size=1480 headers={...} body={"files":[{"dataLink":"[redacted]",...}]}
+--> [seg 1/2][file 3/5] GET /api/v3/data/download
+<-- [seg 1/2][file 3/5] GET /api/v3/data/download status=200 ms=1840 size=5242880
+```
+
+- Masking rules (summary; code: `ssi_sdk/utils/http_log.py`):
+  - Hidden whole as `[redacted]`: passwords, API keys and secrets, tokens, OTP / PIN, signatures, session and cookie values, customer identity numbers, `clientId`, `deviceId`, `username`, `dataLink`, `transactionId`, `accountName`. A key is matched by name part, ignoring case, `_` and `-`, so a short part can hide a harmless key.
+  - Account numbers keep their last 3 characters (`***789`); 3 characters or fewer are hidden whole.
+  - The body of a `/api/v3/auth/` call (token, refresh, OTP request), request and response, is never shown: `[redacted: auth body]`.
+  - `code` is hidden only in the request body of `/api/v3/trading/` calls (orders, FCO), where it is an OTP; elsewhere it is a server error code and stays visible.
+  - Business data (prices, volumes, symbols, balances, order ids) is NOT masked.
+  - If masking fails, the field shows `[redacted: unable to log body]` (or `headers`, `query`): fail closed. This also happens for JSON nested deeper than 64 levels, for a field that takes more than 250 ms to mask, and for malformed JSON that contains a sensitive word or a backslash.
+  - Size: the masked text is cut at 4096 bytes and ends with `[truncated N bytes]`. A body above 4 MiB is not read (`[body skipped: N bytes]`). A body above 64 KiB is not masked whole: a prefix (16 KiB, then 128 KiB if more text is needed) is masked and cut; a secret that starts inside the prefix and ends outside it is hidden up to the end of the prefix.
+- Known limits (the masking is by pattern, so it can miss a secret that has no keyword next to it):
+  - a bare account number or token in free text outside the forms the masking recognises;
+  - JSON nested in many levels of string escaping (5 to 6 levels or more) and doubly escaped text;
+  - malformed JSON syntax in a query, a path or a header;
+  - `Basic <credentials>` outside the `Authorization` header;
+  - a keyword glued to other letters with no separator;
+  - a keyword with a separator inside, such as `pass_word=VALUE` or `pass-word=VALUE`, in free text or in a string value (as a JSON key `pass_word` is hidden);
+  - it can hide too much: plain prose such as `Bearer bonds` is masked;
+  - `N` in `[truncated N bytes]` is only approximate for a large indented body.
+- The DEBUG records of `httpx` and `httpcore` (only if you turn those loggers on yourself) are filtered too: `token=...`, the account and identity values of a URL query, and the headers `Authorization`, cookies, `X-Signature` and any header whose name contains key, token, secret, signature or session (also link, location, credential) are hidden.
 
 ## 3. Authentication
 
@@ -229,7 +268,10 @@ Dates: `"YYYY/MM/DD"` (OHLC also accepts `"YYYY/MM/DD HH:MM:SS"`); `from <= to`,
 | `get_ohlc_1week_historical(...)`, `get_ohlc_1month_historical(...)` | - | deprecated: always raise `ValidationError` (the server answers 400210). Use daily bars |
 | `get_ohlc_all(symbol, timeframe, from_date=None, to_date=None, size=1000, ascending=False)` | `list[OHLCData]` | every page of a range; `timeframe` is a `Timeframe` in `ALLOWED_TIMEFRAMES` (1m, 3m, 5m, 15m, 1h, 1d; 1w/1M raise `ValidationError`); dates default to the start / end of today; `ascending=True` gives oldest first |
 | `iter_ohlc(symbol, timeframe, from_date=None, to_date=None, size=1000)` | `Iterator[OHLCData]` (async: `AsyncIterator`, use `async for`) | lazy version of `get_ohlc_all`, newest first, fetches page after page |
-| `download_ohlc_1minute(symbol)`, `download_ohlc_1day(symbol)` | - | raise `NotImplementedError` (standard): not supported yet; use `get_ohlc_all` / `iter_ohlc` |
+| `download_ohlc_by_date(symbol, timeframe, date, dest_dir, *, overwrite=False, limits=None)` | `list[OHLCFile]` | Parquet file(s) of one day (1m or 15m), see 4.1a |
+| `download_ohlc_by_range(symbol, timeframe, from_date, to_date, dest_dir, *, overwrite=False, limits=None)` | `list[OHLCFile]` | Parquet files of a date range (1m or 15m) |
+| `download_ohlc_by_year(symbol, timeframe, year, dest_dir, *, overwrite=False, limits=None)` | `list[OHLCFile]` | Parquet files of a year (1m or 15m) |
+| `download_ohlc_daily_history(symbol, dest_dir, *, overwrite=False, limits=None)` | `list[OHLCFile]` | whole 1d history, one file `<SYMBOL>.parquet` |
 | `get_indexes()` | `list[MarketIndexes]` | all indexes |
 | `get_indexes_by_board(board: Board)` | `list[MarketIndexes]` | |
 | `get_index_summary(index)` | `MarketIndexSummary | None` | latest summary, e.g. `"VN30"` |
@@ -247,6 +289,80 @@ Dates: `"YYYY/MM/DD"` (OHLC also accepts `"YYYY/MM/DD HH:MM:SS"`); `from <= to`,
 | `get_master_data_historical(from_date, to_date)` | `list[MasterData]` | |
 | `get_corporate_actions(symbol=None, language="vn")` | `list[CorporateAction]` | today; `language` in `("vn", "en")` |
 | `get_corporate_actions_historical(from_date, to_date, symbol=None, language="vn")` | `list[CorporateAction]` | range of at most 5 days (`CORPORATE_ACTIONS_MAX_DAYS`) |
+
+### 4.1a Downloading OHLC files (Parquet): `download_ohlc_*`
+
+Same four methods on `MarketDataService` and `AsyncMarketDataService` (async: `await`). They write whole Parquet files to disk and return `list[OHLCFile]`; they are not the same as `get_ohlc_*` (which return `OHLCData` in memory). The SDK asks the server for the file links, then downloads each file; the caller only sees local files.
+
+| Method | Signature (after `self`) |
+|--------|--------------------------|
+| `download_ohlc_by_date` | `(symbol, timeframe, date, dest_dir, *, overwrite=False, limits=None)` |
+| `download_ohlc_by_range` | `(symbol, timeframe, from_date, to_date, dest_dir, *, overwrite=False, limits=None)` |
+| `download_ohlc_by_year` | `(symbol, timeframe, year: int, dest_dir, *, overwrite=False, limits=None)` |
+| `download_ohlc_daily_history` | `(symbol, dest_dir, *, overwrite=False, limits=None)` |
+
+Input rules (all checked locally; a wrong value raises `ValidationError` and nothing is sent):
+- `symbol`: 1-12 ASCII letters or digits (sent upper-case). `timeframe`: only `Timeframe.MINUTE_1` or `Timeframe.MINUTE_15`; `1d` is refused and has its own method (`download_ohlc_daily_history`, no `timeframe` argument).
+- Dates: exactly `YYYY/MM/DD`, a real day. `date` / `to_date` must not be after today in UTC+7; `from_date <= to_date`. `year`: an `int` 1-9999 (not `bool` or `str`), not after the current year (UTC+7); the current year is cut at today.
+- `dest_dir`: `str` or `os.PathLike`, created when missing; empty or whitespace-only is refused. `overwrite` must be a `bool`; `limits` a `DownloadLimits` or `None`. A 1m range that needs more than `max_requests` listing requests is refused before any request.
+
+Behaviour the caller must know:
+- Files come back whole, as the server serves them: 1m files are weekly, 15m monthly, 1d is the whole history (one file `<SYMBOL>.parquet`, `period_start` / `period_end` are `None`). A file can hold days outside the requested range; filter it yourself. The SDK does not read Parquet.
+- No data gives `[]`. Results are ordered oldest period first. A week that two listing requests both return is downloaded once.
+- `overwrite=False` (default) keeps a file already on disk and does not download it (`already_existed=True`). That keeps the old copy of the current week/month, which may lack the newest data: pass `overwrite=True` to refresh.
+- Files are downloaded one at a time. The first failure stops the call and raises; no partial list is returned. Finished files stay on disk, so a rerun with `overwrite=False` continues. Each file is written to a hidden `.part` file in `dest_dir` and then renamed; a killed process can leave a `.part` file behind. Files are created with mode `0600` (effective on Unix).
+- Not checked against the live server.
+
+`OHLCFile` (7 fields, no link and no token): `path` (absolute, inside `dest_dir`), `symbol`, `timeframe`, `period_start`, `period_end` (`date | None`), `size_bytes`, `already_existed`.
+
+Limits and configuration:
+- `DownloadLimits` (`from ssi_sdk.models import DownloadLimits`), pass as `limits=` per call; the default of the service is `market_data.download_limits`. `max_file_bytes` 2 GiB (a larger file is cancelled), `max_requests` 60, `file_deadline_s` 1800 (30 minutes for the whole file, all tries and waits together; when it runs out the call fails with `APIError`, no retry, no new link). Values must be positive. `max_attempts` and `chunk_size` exist but are internal: do not set them.
+- `Config.download_hosts` (default `()`): hosts besides the `api_url` host that a download link may point at. Needed only when the file server is on another host. Entries are `host` or `host:port` (ASCII, no scheme, path or user info, at most 16); an IP literal is accepted only when listed.
+
+Security: the download link carries a one-time token, so the SDK never prints or stores it (not in logs, errors or `OHLCFile`). The access token is sent only to an https link on the `api_url` host or a `download_hosts` host (an http link only when `api_url` itself is http, for local testing); any other link raises `APIError` ("nothing was downloaded from this link"; in a call that needs several requests, files already saved from earlier requests stay in `dest_dir`). Redirects are not followed. Never add a host you do not trust to `download_hosts`.
+
+Errors:
+
+| Case | Raises |
+|------|--------|
+| bad input; or a local destination problem: `dest_dir` exists as a file, cannot be created or is not writable (checked before any request), the target path is a directory or another non-regular file, or the temporary file cannot be created (these two are found after the listing request) | `ValidationError` |
+| network or server failure, a link that is not allowed, an empty or oversize file, deadline expired | `APIError` |
+| an unexpected answer to the listing request (`files` null, missing or not a list, an entry that is not an object, a bad date), or a failed write while saving the file or a failed rename into place (for example a full disk) | `APIError` |
+| 401 / 403 / 429 from the server | `AuthenticationError` / `ForbiddenError` / `RateLimitError` |
+| `403214` (link wrong, expired or used) | one new link for that file, then `ForbiddenError` if it repeats |
+| `429212` (too many parallel downloads) | waits (`Retry-After` when sent) and reuses the link; `RateLimitError` when tries run out |
+| `404214` (file missing) | `APIError`, no retry |
+| `503207` (server could not check the token) | new link and retry; `APIError` when tries run out |
+
+A TLS or certificate failure is not retried. `error.headers` of a download-step error keeps only the key `retry-after` (lower case, unlike the server's `Retry-After` header): `{"retry-after": "<seconds>"}` when the server sent a plain whole number of at most 30 seconds, otherwise `{}`.
+
+An error of the listing step (`GET data/file`) is cleaned like a download-step error before it reaches you: `response_body` is only `{"code": ..., "msg": ...}` (or `None`), where `msg` is the server text with `token=...`, `Bearer ...` and links hidden, control characters replaced by a space, cut at 200 characters. The server `code` is kept only when it matches `[0-9A-Za-z_-]{1,16}` (otherwise `error.code` is the HTTP status as text); this holds for `error.code` and `response_body`, but `str(error)` is the server message cleaned only of `token=...`, `Bearer ...`, links and control characters, so it can still show the raw server `code`. `error.headers` keeps only `retry-after`, `__cause__` and `__context__` are cleared, and a body nested too deep to parse (`RecursionError`) gives an `APIError` with the fixed message "The file listing could not be read".
+
+Filtering the files is the caller's job. Example with pandas (install `pandas` and `pyarrow` yourself; the SDK does not depend on them). The name of the time column: see the schema supplied by the data provider.
+
+```python
+import pandas as pd
+from ssi_sdk.enums import Timeframe
+
+files = data.market_data.download_ohlc_by_range(
+    "VNM", Timeframe.MINUTE_15, "2026/10/05", "2026/11/20", "./ohlc"
+)
+frames = [pd.read_parquet(f.path) for f in files]
+if frames:
+    df = pd.concat(frames, ignore_index=True)
+    # filter on the time column from the provider's schema:
+    # df = df[(df["<time column>"] >= start) & (df["<time column>"] <= end)]
+```
+
+Short examples (placeholders; use your own `dest_dir`):
+
+```python
+md = data.market_data
+md.download_ohlc_by_date("VNM", Timeframe.MINUTE_1, "2026/12/01", "./ohlc")
+md.download_ohlc_by_year("VNM", Timeframe.MINUTE_15, 2025, "./ohlc", overwrite=True)
+md.download_ohlc_daily_history("VNM", "./ohlc")
+# async: files = await data.market_data.download_ohlc_by_date(...)
+```
 
 ### 4.2 Account: `AccountService` (`trading.account`)
 
@@ -431,6 +547,8 @@ All models are stdlib `@dataclass` classes in `ssi_sdk.models` (import from ther
 | `SecuritiesSummary` | `symbol`, `trading_date`, `price_change`, `price_change_percent`, `open_price`, `high_price`, `low_price`, `close_price`, `average_price: float`, `total_match: int`, `total_match_value: float`, `total_buy: int`, `total_trade_buy: float`, `total_sell: int`, `total_trade_sell: float`, `total_foreign_buy`, `total_foreign_sell`, `remain_foreign_room`, `total_foreign_room`, `total_deal: int`, `total_foreign_buy_value`, `total_foreign_sell_value`, `total_deal_value`, `open_interest`, `settlement_price: float`; `ceiling`, `floor`, `ref_price` (**deprecated, always `None`**, use `get_master_data`); 15 `_raw` fields |
 | `MasterData` | `board: Board | str | None`, `symbol`, `trading_date: str`, `ceiling`, `floor`, `ref_price: float` |
 | `CorporateAction` | `symbol`, `event_title`, `exright_date`, `record_date`, `issue_date`, `exchange`, `ratio: str` |
+| `OHLCFile` | `path: str`, `symbol: str`, `timeframe: Timeframe`, `period_start: date \| None`, `period_end: date \| None`, `size_bytes: int`, `already_existed: bool`; one downloaded OHLC Parquet file, no link and no token (see 4.1a) |
+| `DownloadLimits` | `max_file_bytes: int` (2 GiB), `max_requests: int` (60), `file_deadline_s: float` (1800); internal: `max_attempts`, `chunk_size`; limits of one file download call (`limits=` or `download_limits`) |
 
 `*_raw` fields (41 in total on `OHLCData`, `MarketIndexSummary`, `SecuritiesInfo`, `SecuritiesSummary`): the numeric fields are approximate floats; for an exact value use `Decimal(x.close_price_raw)` (standard `decimal.Decimal`). A raw field is `""` when the server did not send the value.
 
@@ -518,7 +636,7 @@ Wrappers and request DTOs that the SDK uses internally. No public method takes o
 |-------|--------|------|
 | `AccountBalance` | `equity` (`EquityAccountBalance` or `None`), `derivative` (`DerivativeAccountBalance` or `None`) | wrapper parsed from the balance response; `get_equity_balance` / `get_derivative_balance` return the inner object |
 | `PPMMR` | `equity` (`EquityPPMMR` or `None`), `derivative` (`DerivativePPMMR` or `None`) | wrapper parsed from the PPMMR response; `get_equity_ppmmr` / `get_derivative_ppmmr` return the inner object |
-| `DownloadData` / `DownloadDataRequest` | `data`, `total_count` / `symbol`, `timeframe` | not used by any method (`download_ohlc_1minute` / `download_ohlc_1day` raise `NotImplementedError`) |
+| `DownloadData` / `DownloadDataRequest` | `data`, `total_count` / `symbol`, `timeframe` | not used by any method (the file downloads return `OHLCFile`, see 4.1a) |
 | `OHLCRequest` | `symbol`, `from_date`, `to_date`, `timeframe`, `page`, `size` | query of the OHLC methods (built by the SDK) |
 | `SecuritiesInfoRequest` | `symbol`, `board`, `index` | query of the securities info methods (built by the SDK) |
 | `SecuritiesSummaryRequest` | `from_date`, `to_date`, `symbol`, `index`, `page`, `size` | query of the securities summary methods (built by the SDK) |
@@ -692,6 +810,7 @@ Four pairs share one value (aliases): 400104, 401105, 401114, 401013. Meanings c
 9. **Streams**: after `reconnected`, re-read state over REST. Do not treat a missing event as "order not filled". Keep callbacks short and non-blocking; a callback exception is logged and swallowed.
 10. **Decisions stay with humans**: generated code must not decide investment advice, approve limits or transfers; it executes what an authorized person or an approved strategy requested.
 11. **Batch limits**: keep batches within `Config.max_batch_orders`; raising that limit is a decision for the person who owns the order limits.
+12. **OHLC file downloads**: never print, store or forward a download link (it carries a token; the SDK already hides it). Put only hosts you trust in `Config.download_hosts`. Treat `dest_dir` as untrusted input in a service (do not let a client choose it). Filter the returned files yourself: they can hold days outside the range.
 
 ---
 
@@ -835,7 +954,7 @@ The sync forms are the same without `async` / `await`: `with Auth(config) as aut
 
 ### 10.1 Upgrade notes (3.3.2 to 3.4.2, from `CHANGELOG.md`)
 
-No public name, parameter or exception was removed or renamed; every new parameter is optional and last, so 3.3.2 code still imports and runs. These behaviour changes can still break it:
+Two public names were removed: `download_ohlc_1minute` and `download_ohlc_1day` (they only ever raised `NotImplementedError`; see **Removed** below), so a call now raises `AttributeError`. Nothing else was removed or renamed, and every new parameter is optional and last, so other 3.3.2 code still imports and runs. These behaviour changes can still break it:
 
 - **Data API fails closed**: `get_ohlc_*`, `get_securities_summary*`, `get_master_data*`, `get_corporate_actions*`, index and board methods raise `APIError` for a body with an error `code` instead of returning `[]` or the rows. Do not read an empty list as "error".
 - **Positions never `None`**: `Position.equity` is always a list and `Position.derivative` always an `AllDerivativePosition`; `get_open/closed_derivative_positions` return `[]`. Replace `is None` checks with emptiness checks.
@@ -846,11 +965,12 @@ No public name, parameter or exception was removed or renamed; every new paramet
 - **REST GET retried by default** (502/503/504, connection errors, timeouts): up to 4 calls and up to 15 s of extra waiting, each retry uses the rate limit. Writes are never retried. If you retry yourself or need a short total timeout, set `max_get_retries=0` (this turns off the retry on 502/503/504, connection errors and timeouts; a GET that gets HTTP 429 is still waited for and replayed up to 3 times, `RATE_LIMIT_MAX_RETRIES`).
 - **Trading WebSocket signing**: `signature_encoding="auto"` signs as hex from the first command and no longer re-sends a refused command; you get `TradingWSError` (401006 / 401008 / 401013) at once. With `"base64"`, if every signed command fails this way, switch to `"auto"` or `"hex"`.
 - New in 3.4.2: `Config.max_get_retries`, `Config.accept_language`, `ForbiddenError`, `on_close` / `last_close_info` / `CloseInfo`, the sync stream ping, trading WebSocket `place_batch_orders` / `cancel_batch_orders` (typed), `fco_order_book`, `subscribe_*_with_ack`, `SubscribeAckResult`, `TradingEvent`, `TradingWSResponse.server_processing_time`.
+- **Removed**: `download_ohlc_1minute` and `download_ohlc_1day` (they only ever raised `NotImplementedError`); no alias, so a call now raises `AttributeError`. New: `download_ohlc_by_date`, `download_ohlc_by_range`, `download_ohlc_by_year`, `download_ohlc_daily_history`, `OHLCFile`, `DownloadLimits`, `Config.download_hosts` (see 4.1a). Not checked against the live server.
 - Before production, test the sync stream client (new ping) and the sync trading WebSocket (new read path) against UAT.
 
 ### 10.2 Known limitations
 
-- `download_ohlc_1minute` / `download_ohlc_1day` raise `NotImplementedError` (the server has `GET data/file` and `GET data/download`; the SDK does not support them yet).
+- The OHLC file downloads (`download_ohlc_by_*`, `download_ohlc_daily_history`) have not been checked against the live server. They return whole weekly / monthly files that can hold days outside the range, and the SDK does not read Parquet.
 - `get_ohlc_1week_historical` / `get_ohlc_1month_historical` and `Timeframe.WEEK_1` / `MONTH_1` on REST always raise `ValidationError` (server code 400210).
 - `get_derivative_positions` is annotated `-> list[AllDerivativePosition]` but returns one `AllDerivativePosition`.
 - `SecuritiesInfo.index` and `SecuritiesSummary.ceiling` / `floor` / `ref_price` are deprecated and always `None` (no warning when read); use `get_master_data()`. `MaxBuySellResponse.purchase_power` is a deprecated alias of `purchasing_power`.
@@ -903,6 +1023,7 @@ The version lives in `ssi_sdk/_version.py`. Do not bump it without the SDK owner
 | Task | Files |
 |------|-------|
 | new REST method | `services/<area>.py` (sync **and** `Async*`), models in `models/<area>.py`, endpoint in `constant.py` |
+| OHLC file download | shared logic in `services/ohlc_download.py`; the four public methods in `services/market_data.py`; `OHLCFile` and `DownloadLimits` in `models/market_data.py`; `download_hosts` in `config.py` |
 | response parsing | `models/*.from_dict` + `utils/converter.py` |
 | input validation | `utils/validator.py`, service `_build_*` functions |
 | streaming topic / message | `utils/topic.py`, `models/streaming.py`, `services/streaming.py` |
