@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
 from ssi_sdk.constant import DEFAULT_PAGE, DEFAULT_SIZE
 from ssi_sdk.enums import Board, Timeframe
+from ssi_sdk.exceptions import ValidationError
 from ssi_sdk.utils import to_float, to_int, to_number, to_opt_float, to_opt_int
 
 
@@ -50,8 +52,8 @@ def _raw_text(value: Any) -> str:
 class DownloadDataRequest:
     """Bulk download data request.
 
-    Deprecated: the server has ``GET data/file`` and ``GET data/download``, but this SDK does
-    not support them yet, so nothing uses this model. Do not build on it.
+    Deprecated and unused. File downloads go through the ``download_ohlc_by_*`` methods, which
+    return ``OHLCFile`` results. Do not build on this model.
     """
 
     symbol: str = ""
@@ -127,6 +129,37 @@ class OHLCRequest:
             "pageIndex": self.page,
             "pageSize": self.size,
         }
+
+
+@dataclass
+class OHLCFile:
+    """One OHLC Parquet file the SDK downloaded (or found already on disk).
+
+    It holds no download link and no token. The file is the server's file as is: a 1m file
+    covers a whole week and a 15m file a whole month, so it can hold days outside the range
+    you asked for (filter by the time column yourself; the SDK does not read Parquet).
+
+    Attributes:
+        path: Absolute path of the file, inside the ``dest_dir`` you gave.
+        symbol: Upper-case ticker symbol.
+        timeframe: ``Timeframe.MINUTE_1``, ``MINUTE_15`` or ``DAY_1`` (daily history).
+        period_start: First day the file covers (1m: Monday of its week; 15m: first of its
+            month); None for daily history, which has no period.
+        period_end: Last day the file covers (1m: Sunday; 15m: last of the month); None for
+            daily history.
+        size_bytes: Bytes written, or the size of the existing file when ``already_existed``.
+        already_existed: True when the file was already there and ``overwrite`` was False, so
+            nothing was downloaded; False when it was downloaded now (also when it replaced an
+            older file with ``overwrite=True``).
+    """
+
+    path: str
+    symbol: str
+    timeframe: Timeframe
+    period_start: date | None
+    period_end: date | None
+    size_bytes: int
+    already_existed: bool
 
 
 @dataclass
@@ -850,3 +883,41 @@ class SecuritiesSummary:
             )
             for item in data
         ]
+
+
+@dataclass
+class DownloadLimits:
+    """Limits of one OHLC file download call (pass as ``limits=`` or set ``download_limits``).
+
+    The defaults are the SDK's own proposals. Public options are ``max_file_bytes``,
+    ``max_requests`` and ``file_deadline_s``; each can differ per call (the ``limits`` argument
+    of the ``download_ohlc_*`` methods) and the service's ``download_limits`` is the default.
+
+    Attributes:
+        max_file_bytes: A file larger than this is cancelled (default 2 GiB).
+        max_requests: A 1m range needing more ``GET data/file`` requests than this is refused
+            before any request is sent (default 60, about ten years).
+        file_deadline_s: Total time allowed for one file, in seconds, all tries together
+            (default 30 minutes). When it runs out the call fails; it is not retried and no new
+            link is asked for.
+        max_attempts: INTERNAL, not part of the public API (may change or go away): tries per
+            file over every retryable failure (default 3).
+        chunk_size: INTERNAL, not part of the public API (may change or go away): bytes read
+            from the body at a time (default 1 MiB).
+    """
+
+    max_file_bytes: int = 2 * 1024**3
+    max_requests: int = 60
+    file_deadline_s: float = 30 * 60
+    max_attempts: int = 3
+    chunk_size: int = 1024 * 1024
+
+    def validate(self) -> None:
+        """Refuse a non-positive or non-numeric limit."""
+        for name in ("max_file_bytes", "max_requests", "max_attempts", "chunk_size"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValidationError(f"{name} must be a positive integer")
+        value = self.file_deadline_s
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+            raise ValidationError("file_deadline_s must be a positive number")

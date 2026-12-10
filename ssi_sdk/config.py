@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from dataclasses import dataclass, field, fields
 
@@ -69,6 +70,80 @@ def _check_max_get_retries(value: object) -> int:
     return value
 
 
+# ``download_hosts``: at most this many entries, each ``host`` or ``host:port`` (ASCII).
+MAX_DOWNLOAD_HOSTS = 16
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_DOMAIN_RE = re.compile(_LABEL + r"(?:\." + _LABEL + r")*")
+_PORT_RE = re.compile(r"[0-9]{1,5}")
+
+
+def _bad_download_hosts(detail: str) -> ValidationError:
+    # Never shows the offending value (it may be a link, a token or attacker-chosen text).
+    return ValidationError(
+        "download_hosts must be a list of at most "
+        f"{MAX_DOWNLOAD_HOSTS} ASCII 'host' or 'host:port' entries (no scheme, path, user info, "
+        f"space or control character); {detail}"
+    )
+
+
+def _check_download_host(entry: object) -> str:
+    """One entry, normalised (host lower-cased, IDNA-checked); ``ValidationError`` otherwise."""
+    if not isinstance(entry, str) or not entry or len(entry) > 270 or not entry.isascii():
+        raise _bad_download_hosts("an entry is not valid")
+    if not all(0x21 <= ord(c) <= 0x7E for c in entry):  # no space, control or DEL
+        raise _bad_download_hosts("an entry is not valid")
+    port = ""
+    if entry.startswith("["):  # IPv6 literal: [::1] or [::1]:8443
+        end = entry.find("]")
+        host, rest = (entry[1:end], entry[end + 1 :]) if end > 0 else ("", "x")
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            raise _bad_download_hosts("an entry is not valid") from None
+        if rest and not rest.startswith(":"):
+            raise _bad_download_hosts("an entry is not valid")
+        port = rest[1:] if rest else ""
+        shown = f"[{host.lower()}]"
+        has_port = bool(rest)
+    else:
+        host, sep, port = entry.partition(":")
+        has_port = bool(sep)
+        if ":" in port:
+            raise _bad_download_hosts("an entry is not valid")
+        try:
+            ipaddress.IPv4Address(host)
+            is_ip = True
+        except ValueError:
+            is_ip = False
+        if not is_ip:
+            if not _DOMAIN_RE.fullmatch(host) or len(host) > 253:
+                raise _bad_download_hosts("an entry is not valid")
+            try:
+                host.encode("idna")
+            except UnicodeError:
+                raise _bad_download_hosts("an entry is not valid") from None
+        shown = host.lower()
+    if has_port:
+        if not _PORT_RE.fullmatch(port) or not 1 <= int(port) <= 65535:
+            raise _bad_download_hosts("an entry is not valid")
+        shown = f"{shown}:{int(port)}"
+    return shown
+
+
+def _check_download_hosts(value: object) -> tuple[str, ...]:
+    """Validate ``Config.download_hosts``: ``None`` means none. A list or tuple, not a bare str."""
+    if value is None:
+        return ()
+    if not isinstance(value, (list, tuple)) or len(value) > MAX_DOWNLOAD_HOSTS:
+        raise _bad_download_hosts("the value is not a list of that size")
+    out: list[str] = []
+    for entry in value:
+        host = _check_download_host(entry)
+        if host not in out:
+            out.append(host)
+    return tuple(out)
+
+
 @dataclass(repr=False)
 class Config:
     """SDK configuration.
@@ -122,6 +197,12 @@ class Config:
             ``Retry-After`` on 502/503/504 is honoured up to 10 s. Must be an ``int`` from 0 to
             10 (``None`` means the default); anything else raises ``ValidationError`` at once,
             without echoing the value.
+        download_hosts: Hosts besides ``api_url``'s own that an OHLC file link may point at
+            (``download_ohlc_*``); the access token is sent to them. Default empty: only the
+            ``api_url`` host. Each entry is ``host`` or ``host:port``, ASCII (a domain is checked
+            as IDNA), with no scheme, path, user info, space or control character; at most 16.
+            An IP literal is accepted only when listed here. Anything else raises
+            ``ValidationError`` at once, without echoing the value.
     """
 
     client_id: str = ""
@@ -145,13 +226,16 @@ class Config:
     otp_poll_max_wait_ms: int = DEFAULT_OTP_POLL_MAX_WAIT_MS
     accept_language: str | None = None
     max_get_retries: int = DEFAULT_MAX_GET_RETRIES
+    download_hosts: tuple[str, ...] = ()
 
     def __setattr__(self, name: str, value: object) -> None:
-        """Validate ``accept_language`` and ``max_get_retries`` on every assignment (init too)."""
+        """Validate ``accept_language``, ``max_get_retries``, ``download_hosts`` on assignment."""
         if name == "accept_language":
             value = _check_accept_language(value)
         elif name == "max_get_retries":
             value = _check_max_get_retries(value)
+        elif name == "download_hosts":
+            value = _check_download_hosts(value)
         super().__setattr__(name, value)
 
     def __repr__(self) -> str:
