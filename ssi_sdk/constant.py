@@ -183,10 +183,9 @@ WS_SERVER_MAX_CONNECTIONS = 10  # the server allows this many sockets per client
 # topic list is split over several subscribe/unsubscribe frames.
 WS_MAX_FRAME_BYTES = 4000
 
-# Protocol-level ping of the SYNC stream client. ``websocket-client`` sends NO ping by default
-# (``ping_interval=0``), so a half-open socket would never be noticed. The async client already
-# gets ``websockets``' own default (ping every 20 s). FastConnect.Stream keepalive is 30 s, so
-# the sync client pings every 20 s too. ``websocket-client`` rejects ``ping_timeout >=
-# ping_interval``, so the pong deadline is shorter: 10 s.
+# Keepalive of the SYNC stream client, run by the SDK itself (not by ``websocket-client``): a
+# protocol-level ping every 20 s, with no deadline for its pong. The socket is dropped only after
+# 60 s without any frame from the server (data, pong or ping); time spent inside user callbacks does
+# not count. FastConnect.Stream keepalive is 30 s.
 WS_PING_INTERVAL_MS = 20_000
-WS_PING_TIMEOUT_MS = 10_000
+WS_IDLE_TIMEOUT_MS = 60_000
