@@ -1,6 +1,6 @@
-# AGENT.md - Integration Guide for AI Coding Assistants: ssi-sdk (Python) 3.4.2
+# AGENT.md - Integration Guide for AI Coding Assistants: ssi-sdk (Python) 3.4.3
 
-This guide is for AI coding assistants and for people who write code against the Python package `ssi-sdk` 3.4.2 (import name `ssi_sdk`). It is meant to be complete enough that you never have to guess a name, a default or a behaviour. Every name in backticks exists in the SDK source (folder `ssi_sdk/`), except standard Python, `httpx` and HTTP names (for example `asyncio`, `Decimal`, `httpx.TimeoutException`, `AttributeError`), which are marked as standard where it matters.
+This guide is for AI coding assistants and for people who write code against the Python package `ssi-sdk` 3.4.3 (import name `ssi_sdk`). It is meant to be complete enough that you never have to guess a name, a default or a behaviour. Every name in backticks exists in the SDK source (folder `ssi_sdk/`), except standard Python, `httpx` and HTTP names (for example `asyncio`, `Decimal`, `httpx.TimeoutException`, `AttributeError`), which are marked as standard where it matters.
 
 Source of truth: the code in folder `ssi_sdk/`. If this guide and the code ever disagree, the code wins. Statements about the server come from the SDK code, its docstrings and `CHANGELOG.md`; nothing here was checked against the live server.
 
@@ -31,14 +31,14 @@ Appendix A: working on the SDK itself (repository rules, CRLF)
 ## 1. Installation, version, runtime
 
 ```bash
-pip install "ssi-sdk==3.4.2"        # from the package index your organisation uses (PIP_INDEX_URL)
+pip install "ssi-sdk==3.4.3"        # from the package index your organisation uses (PIP_INDEX_URL)
 ```
 
 | Item | Value |
 |------|-------|
 | Distribution name | `ssi-sdk` |
 | Import name | `ssi_sdk` (enums in `ssi_sdk.enums`, models in `ssi_sdk.models`) |
-| Version | 3.4.2 (`ssi_sdk.__version__` = `"3.4.2"`, from `ssi_sdk/_version.py`; `pyproject.toml` reads it, `dynamic = ["version"]`) |
+| Version | 3.4.3 (`ssi_sdk.__version__` = `"3.4.3"`, from `ssi_sdk/_version.py`; `pyproject.toml` reads it, `dynamic = ["version"]`) |
 | Python | `>= 3.10` (`requires-python = ">=3.10"`) |
 | Runtime dependencies | `httpx>=0.27.0`, `websockets>=13.0` (async WebSocket), `websocket-client>=1.7.0` (sync WebSocket). Nothing else |
 | API | SSI FastConnect v3: REST (auth, market data, account, portfolio, orders, conditional orders) and two WebSockets (market data + trading events stream; trading WebSocket for orders) |

@@ -8,7 +8,7 @@ duration renames in 3.3.0 (see the table below): they have no alias on purpose, 
 would silently become 30 ms instead of 30 s.
 
 
-## Unreleased
+## 3.4.3 - 2026-12-29
 
 ### Changed
 - **DEFAULT CHANGE: the sync stream client no longer requires a pong in time.** `WebSocketClient` still sends a WebSocket ping every
