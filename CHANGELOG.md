@@ -19,6 +19,11 @@ would silently become 30 ms instead of 30 s.
   link is therefore noticed after about 60 s. `WS_PING_TIMEOUT_MS` is removed and `WS_IDLE_TIMEOUT_MS` added (both internal, not
   settable through `Config`). The async client and the trading WebSocket are unchanged.
 
+### Fixed
+- The sync stream client could disconnect and reconnect while callbacks were slow or messages were queuing up: the pong is read
+  on the same thread as the data, so it could miss the 10 s deadline on a healthy connection. Note that a server may still close a
+  connection whose client is too slow to answer its pings: keep callbacks short and hand heavy work to another thread or a queue.
+
 
 ## 3.4.2 - 2026-12-07
 
