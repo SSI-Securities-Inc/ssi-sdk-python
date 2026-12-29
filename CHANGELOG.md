@@ -8,6 +8,23 @@ duration renames in 3.3.0 (see the table below): they have no alias on purpose, 
 would silently become 30 ms instead of 30 s.
 
 
+## 3.4.3 - 2026-12-29
+
+### Changed
+- **DEFAULT CHANGE: the sync stream client no longer requires a pong in time.** `WebSocketClient` still sends a WebSocket ping every
+  20 s, on a clock and whether or not the previous pong is back, but a late or missing pong alone no longer drops the connection.
+  The connection is treated as lost only after 60 s without any frame from the server (data, pong or ping); time spent inside your
+  callbacks does not count, and the count starts again when the callback returns. Then the client logs
+  `WebSocket error: WebSocketTimeoutException`, calls `on_close` once (code 1006) and reconnects when `auto_reconnect` is on. A dead
+  link is therefore noticed after about 60 s. `WS_PING_TIMEOUT_MS` is removed and `WS_IDLE_TIMEOUT_MS` added (both internal, not
+  settable through `Config`). The async client and the trading WebSocket are unchanged.
+
+### Fixed
+- The sync stream client could disconnect and reconnect while callbacks were slow or messages were queuing up: the pong is read
+  on the same thread as the data, so it could miss the 10 s deadline on a healthy connection. Note that a server may still close a
+  connection whose client is too slow to answer its pings: keep callbacks short and hand heavy work to another thread or a queue.
+
+
 ## 3.4.2 - 2026-12-07
 
 This release changes some **default behaviour** (see "Changed", marked **DEFAULT CHANGE**) and makes several

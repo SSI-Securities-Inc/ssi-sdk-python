@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
+import os
 import random
 import re
+import socket
+import struct
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -26,8 +30,8 @@ from ssi_sdk.constant import (
     HEADER_ACCEPT,
     HEADER_AUTHORIZATION,
     HEADER_CONTENT_TYPE,
+    WS_IDLE_TIMEOUT_MS,
     WS_PING_INTERVAL_MS,
-    WS_PING_TIMEOUT_MS,
     WS_ROUTE_ERROR,
     WS_THREAD_JOIN_TIMEOUT_MS,
     WS_THREAD_NAME,
@@ -67,6 +71,12 @@ TokenProvider = Callable[[bool], "str | None | Awaitable[str | None]"]
 
 # A connection that lasted at least this long counts as healthy: the backoff starts over.
 _STABLE_SECONDS = 10.0
+# Sync keepalive: longest wait for the send lock before a ping is skipped.
+_PING_LOCK_TIMEOUT_SECONDS = 1.0
+# Sync keepalive, after the silence limit: longest wait to send the close frame, and the pause
+# before shutdown() and again before close() of the dead socket.
+_CLOSE_SEND_TIMEOUT_SECONDS = 1.0
+_ABORT_GRACE_SECONDS = 0.1
 
 
 def _handshake_status(error: BaseException) -> int | None:
@@ -142,6 +152,139 @@ def _auth_error(status: int) -> AuthenticationError:
         code=str(status),
         status_code=status,
     )
+
+
+class _SyncKeepalive:
+    """Keepalive of ONE sync socket: ping on a clock, drop the socket only when it goes silent.
+
+    A ping is sent every ``interval`` seconds after the socket opened, whether or not the pong of
+    the previous one is back: a late or missing pong alone never ends the socket. The socket ends
+    (close frame 1011, then the OS socket is shut down and closed, so the supervisor reconnects)
+    only after ``idle`` seconds without any frame from the server: data, pong or ping. While the
+    socket's thread is inside a user callback (:meth:`in_callback`) nothing is read, so that time
+    is not silence: the count starts again when the callback returns. ``websocket-client``'s own
+    ping is not used.
+
+    It only ever touches the socket it was built for, never the one of a later reconnect.
+    """
+
+    def __init__(self, app: Any, core: Any, interval: float, idle: float):
+        self.app = app
+        self.timed_out = False  # True: this keepalive ended the socket
+        self._core = core  # websocket.WebSocket
+        self._raw = core.sock  # socket.socket or ssl.SSLSocket
+        self._interval = interval
+        self._idle = idle
+        self._last_frame = time.monotonic()
+        self._busy = False  # True: the socket's thread is inside a user callback
+        self._stopped = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, name="ssi-ws-keepalive", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        """The socket is ending: no more pings, and no timeout can be declared after this."""
+        with self._lock:
+            self._stopped.set()
+
+    def join(self) -> None:
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=WS_THREAD_JOIN_TIMEOUT_MS / 1000)
+
+    def on_frame(self, _app: Any = None, _data: Any = None) -> None:
+        """A ping or pong arrived (runs on the socket's thread): the link is alive."""
+        self._last_frame = time.monotonic()
+
+    @contextlib.contextmanager
+    def in_callback(self):
+        """Around work on the socket's thread that runs user callbacks (a data frame included)."""
+        with self._lock:
+            self._busy = True
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._last_frame = time.monotonic()
+                self._busy = False
+
+    def close_socket(self) -> None:
+        """Close the OS socket (on Windows only this wakes a blocked ``select``/``recv``)."""
+        try:
+            self._raw.close()
+        except OSError:
+            logger.debug("Error while closing the socket", exc_info=True)
+
+    def _idle_left(self) -> float:
+        """Seconds of silence still allowed (the full limit while a callback runs)."""
+        with self._lock:
+            if self._busy:
+                return self._idle
+            return self._last_frame + self._idle - time.monotonic()
+
+    def _run(self) -> None:
+        next_ping = time.monotonic() + self._interval
+        while True:
+            wait = min(next_ping - time.monotonic(), self._idle_left())
+            if self._stopped.wait(max(0.0, wait)):
+                return
+            if self._idle_left() <= 0:
+                self._abort(ws_sync.WebSocketTimeoutException("no frame received"))
+                if self.timed_out or not self._core.connected or not self.app.keep_running:
+                    return  # ended here, or already ending
+                continue  # a frame or a callback got in first
+            if time.monotonic() >= next_ping:
+                next_ping = max(next_ping + self._interval, time.monotonic())
+                self._ping()
+
+    def _ping(self) -> None:
+        """One ping; a failure is not a verdict (silence is), and it must not block the watch."""
+        # another sender stuck on a dead link holds this lock: skip rather than hang behind it
+        if not self._core.lock.acquire(timeout=_PING_LOCK_TIMEOUT_SECONDS):
+            return
+        self._core.lock.release()
+        try:
+            self._core.ping(os.urandom(4))
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logger.debug("Could not send a ping: %s", type(exc).__name__)
+
+    def _abort(self, error: Exception) -> None:
+        with self._lock:
+            # already ending (close frame, disconnect(), token cycle): not ours to report
+            if self._stopped.is_set() or not self._core.connected or not self.app.keep_running:
+                return
+            # checked again under the lock: a frame or a callback may have just got in
+            if self._busy or time.monotonic() - self._last_frame < self._idle:
+                return
+            self.timed_out = True
+        logger.error("WebSocket error: %s", type(error).__name__)
+        self._core.connected = False  # no close handshake on a dead link
+        self.app.keep_running = False  # the reader must not answer the peer's close echo
+        self._send_close_frame()
+        time.sleep(_ABORT_GRACE_SECONDS)  # let a live peer read it before a possible TCP reset
+        try:
+            # The base method: SSLSocket.shutdown() would drop the TLS state under the reader.
+            socket.socket.shutdown(self._raw, socket.SHUT_RDWR)  # wakes the reader (not Windows)
+        except (OSError, TypeError):
+            logger.debug("Error while shutting down the socket", exc_info=True)
+        time.sleep(_ABORT_GRACE_SECONDS)
+        self.close_socket()
+
+    def _send_close_frame(self) -> None:
+        """Best effort and bounded: close code 1011, as on the async client's ping timeout."""
+        frame = ws_sync.ABNF.create_frame(
+            struct.pack("!H", 1011) + b"idle timeout", ws_sync.ABNF.OPCODE_CLOSE
+        )
+        try:
+            if self._core.lock.acquire(timeout=_CLOSE_SEND_TIMEOUT_SECONDS):
+                try:
+                    self._raw.settimeout(_CLOSE_SEND_TIMEOUT_SECONDS)
+                    self._raw.sendall(frame.format())
+                finally:
+                    self._core.lock.release()
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.debug("Could not send the close frame", exc_info=True)
 
 
 class AsyncWebSocketClient:
@@ -639,6 +782,10 @@ class WebSocketClient:
     jittered backoff and a fresh token (``token_provider`` is called from that background
     thread), cycle the socket ahead of token expiry, honour the server's refusal frames, and
     re-send every subscription. The old socket is always closed before a new one opens.
+
+    Each open socket has its own keepalive thread (:class:`_SyncKeepalive`): it pings every 20 s
+    and drops the socket only after 60 s without any frame from the server (time spent inside
+    your callbacks does not count). Unlike the async client, a late pong alone never drops it.
     """
 
     def __init__(
@@ -697,6 +844,7 @@ class WebSocketClient:
         self._reconnect_count = 0
         self._last_close_info: CloseInfo | None = None
         self._close_args: tuple[Any, Any] | None = None  # what the socket's on_close reported
+        self._keepalive: _SyncKeepalive | None = None  # of the socket that is open now
         self.on_state: Callable[[ConnectionEvent], Any] | None = None
         self.on_close: Callable[[CloseInfo], Any] | None = None
         self._headers: dict = {
@@ -801,6 +949,9 @@ class WebSocketClient:
         """Stop the supervisor, close the socket and forget the subscriptions."""
         self._closing.set()
         self._opened.clear()
+        keepalive = self._keepalive
+        if keepalive is not None:
+            keepalive.stop()  # first: a slow close handshake must not count as silence
         app = self._ws
         if app is not None:
             try:
@@ -810,6 +961,8 @@ class WebSocketClient:
         thread = self._supervisor
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=WS_THREAD_JOIN_TIMEOUT_MS / 1000)
+        if keepalive is not None:
+            keepalive.join()
         self._ws = None
         self._supervisor = None
         self._subscriptions.clear()
@@ -888,16 +1041,12 @@ class WebSocketClient:
             self._ready.set()
 
     def _run_forever_kwargs(self) -> dict[str, Any]:
-        """Keyword arguments for ``run_forever``: ping settings and proxy settings.
+        """Keyword arguments for ``run_forever``: proxy settings only.
 
-        ``websocket-client`` does not ping unless asked (``ping_interval=0``). A missed pong makes
-        it end ``run_forever`` (``WebSocketTimeoutException`` -> ``on_error``/``on_close``), and
-        the supervisor then reconnects like for any other closed socket.
+        No ``ping_interval`` / ``ping_timeout``: the SDK runs its own keepalive
+        (:class:`_SyncKeepalive`).
         """
-        kwargs: dict[str, Any] = {
-            "ping_interval": WS_PING_INTERVAL_MS / 1000,
-            "ping_timeout": WS_PING_TIMEOUT_MS / 1000,
-        }
+        kwargs: dict[str, Any] = {}
         if self._config.proxy:
             parsed = urlparse(self._config.proxy)
             kwargs["http_proxy_host"] = parsed.hostname
@@ -1025,6 +1174,7 @@ class WebSocketClient:
         url = self._config.streaming_url
         logger.debug("Connecting to WebSocket %s", safe_url(url))
         self._first_connect = first
+        self._keepalive = None
         self._ws = self._app_factory(
             url,
             header=[f"{k}: {v}" for k, v in headers.items()],
@@ -1041,6 +1191,30 @@ class WebSocketClient:
         finally:
             if stop is not None:
                 stop.set()
+            self._end_keepalive()
+
+    def _start_keepalive(self, app: Any) -> None:
+        """Start the keepalive of the socket that just opened (an app without one is skipped)."""
+        core = getattr(app, "sock", None)
+        if getattr(core, "sock", None) is None or self._closing.is_set():
+            return
+        keepalive = _SyncKeepalive(
+            app, core, WS_PING_INTERVAL_MS / 1000, WS_IDLE_TIMEOUT_MS / 1000
+        )
+        app.on_ping = keepalive.on_frame
+        app.on_pong = keepalive.on_frame
+        self._keepalive = keepalive
+        keepalive.start()
+
+    def _end_keepalive(self) -> None:
+        """The socket ended: stop its keepalive thread before another socket is opened."""
+        keepalive, self._keepalive = self._keepalive, None
+        if keepalive is None:
+            return
+        keepalive.stop()
+        keepalive.join()
+        if keepalive.timed_out:
+            keepalive.close_socket()  # the library skips it: the socket is marked disconnected
 
     def _refresh_plan(self) -> tuple[float, bool] | None:
         """``next_refresh_wait`` for the current expiry and clock (None: no proactive refresh)."""
@@ -1099,6 +1273,11 @@ class WebSocketClient:
 
     # ── callbacks (run on the socket's thread) ───────────────
 
+    def _in_callback(self) -> contextlib.AbstractContextManager:
+        """Marks time on the socket's thread that must not count as silence on the link."""
+        keepalive = self._keepalive
+        return contextlib.nullcontext() if keepalive is None else keepalive.in_callback()
+
     def _on_open(self, ws_app: Any) -> None:
         """Restore subscriptions, then signal that the socket is up."""
         for request in (part for r in self._subscriptions.requests() for part in split_request(r)):
@@ -1109,25 +1288,29 @@ class WebSocketClient:
                 break
         self._open_seen = True
         self._opened.set()
+        self._start_keepalive(ws_app)
         if self._first_connect:
             self._ready.set()
-            self._emit("connected")
+            with self._in_callback():
+                self._emit("connected")
         else:
             self._reconnect_count += 1
             logger.info("WebSocket reconnected (#%d)", self._reconnect_count)
-            self._emit("reconnected")
+            with self._in_callback():
+                self._emit("reconnected")
         logger.info("WebSocket connected to %s", safe_url(self._config.streaming_url))
 
     def _on_message(self, _ws: Any, raw_message: str) -> None:
         """Decode an incoming frame and dispatch it to the handlers on its routes."""
-        message = decode_message(raw_message)
-        if message is None:
-            return
-        if WS_ROUTE_ERROR in routes_of(message):
-            self._rejection = message
-        self._dispatch(message)
-        if self._rejection is message and self._ws is not None:
-            self._ws.close()  # the server is refusing this socket: leave the loop now
+        with self._in_callback():  # silence is counted again once the handlers have returned
+            message = decode_message(raw_message)
+            if message is None:
+                return
+            if WS_ROUTE_ERROR in routes_of(message):
+                self._rejection = message
+            self._dispatch(message)
+            if self._rejection is message and self._ws is not None:
+                self._ws.close()  # the server is refusing this socket: leave the loop now
 
     def _dispatch(self, message: dict[str, Any]) -> None:
         """Hand a decoded frame to every handler on its routes.
@@ -1144,6 +1327,9 @@ class WebSocketClient:
 
     def _on_error(self, _ws: Any, error: Exception) -> None:
         """Remember a handshake failure so the supervisor can react to its HTTP status."""
+        keepalive = self._keepalive
+        if keepalive is not None and keepalive.timed_out:
+            return  # follow-on error of the socket the keepalive ended (already logged)
         close = close_args_of_frame(error)
         if close is not None:
             # websocket-client 1.8+ hands the peer's close frame to on_error (and then calls
@@ -1160,6 +1346,12 @@ class WebSocketClient:
         """Keep the close frame's code and reason; the supervisor decides what happens next
         (:meth:`_note_close`). This also runs when we close the socket ourselves."""
         self._opened.clear()
+        keepalive = self._keepalive
+        if keepalive is not None:
+            keepalive.stop()
+            if keepalive.timed_out:  # as the async client: 1006, whatever arrived afterwards
+                self._close_args = (None, None)
+                return
         if close_status_code is not None or self._close_args is None:
             self._close_args = (close_status_code, close_msg)  # else keep the frame from on_error
         logger.debug("WebSocket connection closed (code=%s)", close_status_code)

@@ -1,6 +1,6 @@
-# AGENT.md - Integration Guide for AI Coding Assistants: ssi-sdk (Python) 3.4.2
+# AGENT.md - Integration Guide for AI Coding Assistants: ssi-sdk (Python) 3.4.3
 
-This guide is for AI coding assistants and for people who write code against the Python package `ssi-sdk` 3.4.2 (import name `ssi_sdk`). It is meant to be complete enough that you never have to guess a name, a default or a behaviour. Every name in backticks exists in the SDK source (folder `ssi_sdk/`), except standard Python, `httpx` and HTTP names (for example `asyncio`, `Decimal`, `httpx.TimeoutException`, `AttributeError`), which are marked as standard where it matters.
+This guide is for AI coding assistants and for people who write code against the Python package `ssi-sdk` 3.4.3 (import name `ssi_sdk`). It is meant to be complete enough that you never have to guess a name, a default or a behaviour. Every name in backticks exists in the SDK source (folder `ssi_sdk/`), except standard Python, `httpx` and HTTP names (for example `asyncio`, `Decimal`, `httpx.TimeoutException`, `AttributeError`), which are marked as standard where it matters.
 
 Source of truth: the code in folder `ssi_sdk/`. If this guide and the code ever disagree, the code wins. Statements about the server come from the SDK code, its docstrings and `CHANGELOG.md`; nothing here was checked against the live server.
 
@@ -31,14 +31,14 @@ Appendix A: working on the SDK itself (repository rules, CRLF)
 ## 1. Installation, version, runtime
 
 ```bash
-pip install "ssi-sdk==3.4.2"        # from the package index your organisation uses (PIP_INDEX_URL)
+pip install "ssi-sdk==3.4.3"        # from the package index your organisation uses (PIP_INDEX_URL)
 ```
 
 | Item | Value |
 |------|-------|
 | Distribution name | `ssi-sdk` |
 | Import name | `ssi_sdk` (enums in `ssi_sdk.enums`, models in `ssi_sdk.models`) |
-| Version | 3.4.2 (`ssi_sdk.__version__` = `"3.4.2"`, from `ssi_sdk/_version.py`; `pyproject.toml` reads it, `dynamic = ["version"]`) |
+| Version | 3.4.3 (`ssi_sdk.__version__` = `"3.4.3"`, from `ssi_sdk/_version.py`; `pyproject.toml` reads it, `dynamic = ["version"]`) |
 | Python | `>= 3.10` (`requires-python = ">=3.10"`) |
 | Runtime dependencies | `httpx>=0.27.0`, `websockets>=13.0` (async WebSocket), `websocket-client>=1.7.0` (sync WebSocket). Nothing else |
 | API | SSI FastConnect v3: REST (auth, market data, account, portfolio, orders, conditional orders) and two WebSockets (market data + trading events stream; trading WebSocket for orders) |
@@ -707,7 +707,7 @@ Type aliases: `FCOTypeLike`, `FCOOperatorLike`, `FCOStatusLike` (enum or its lit
 | `WS_TOKEN_REFRESH_LEAD_MS` | 60000 | stream reconnects with a fresh token this long before expiry |
 | `WS_TOKEN_REFRESH_MAX_WAIT_MS` | 86400000 | the refresh timer waits at most 24 h in one go, then re-checks |
 | `WS_TOKEN_REFRESH_MIN_INTERVAL_MS` | 30000 | two proactive refreshes of one stream are at least 30 s apart |
-| `WS_PING_INTERVAL_MS` / `WS_PING_TIMEOUT_MS` | 20000 / 10000 | sync stream ping and pong timeout (fixed, not in `Config`) |
+| `WS_PING_INTERVAL_MS` / `WS_IDLE_TIMEOUT_MS` | 20000 / 60000 | sync stream ping period, and the longest silence (no frame at all) before the socket is dropped (fixed, not in `Config`) |
 | `WS_MAX_FRAME_BYTES` | 4000 | the SDK splits a larger subscribe request (its own precaution) |
 | `DEFAULT_API_URL`, `DEFAULT_STREAMING_URL`, `DEFAULT_TRADING_API_DOMAIN`, `DEFAULT_TRADING_WS_DOMAIN`, `TRADING_WS_PATH` | see 2.1 | endpoints |
 | `EP_*` | `/api/v3/...` | REST paths (for reference; call the service methods instead) |
@@ -778,7 +778,7 @@ Four pairs share one value (aliases): 400104, 401105, 401114, 401013. Meanings c
 - 429 refusal (rate limited): the stream waits at least 30 s and at most 3 min (`WS_RATE_LIMIT_BACKOFF_MS` .. `WS_RATE_LIMIT_MAX_WAIT_MS`) before trying again.
 - 403 refusal: the stream reconnects once with a freshly refreshed token; if refused again it stops with `ForbiddenError` (no further retry). When the stream gives up, `on_connection` gets `failed` and `last_error` holds the error.
 - Proactive token refresh: the stream reconnects with a fresh token 60 s before the token expires. The timer waits at most 24 h in one go and then re-checks; two proactive refreshes of one stream are at least 30 s apart (the first one after `connect()` is not held), so an expiry still in the past after a refresh cannot cause a tight refresh + reconnect loop.
-- The sync client pings every 20 s and drops the socket if no pong comes within 10 s (then reconnects if `auto_reconnect`). Fixed values.
+- The sync client pings every 20 s and does not require the pong in time. It drops the socket only after 60 s without any frame from the server (data, pong or ping), not counting time spent inside your callbacks (then reconnects if `auto_reconnect`). Fixed values.
 - Frames that are not a JSON object are dropped (content never logged). A partly refused subscribe ack (`ok` with `Invalid` / `Denied` / `Rejected (subscription limit reached)`) logs one warning with category and count only.
 - A subscribe request whose JSON would exceed 4000 bytes is split by the SDK.
 
